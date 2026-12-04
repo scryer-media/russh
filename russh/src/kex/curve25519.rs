@@ -72,7 +72,7 @@ impl KexAlgorithmImplementor for Curve25519Kex {
             pubkey
         };
 
-        let server_secret = rand::random::<[u8; 32]>();
+        let server_secret = crate::keys::key::random_array::<32>();
         let server_pubkey = MontgomeryPoint::mul_base_clamped(server_secret);
 
         // fill exchange.
@@ -96,7 +96,7 @@ impl KexAlgorithmImplementor for Curve25519Kex {
         client_ephemeral: &mut Vec<u8>,
         writer: &mut impl Writer,
     ) -> Result<(), crate::Error> {
-        let client_secret = rand::random::<[u8; 32]>();
+        let client_secret = crate::keys::key::random_array::<32>();
         let client_pubkey = MontgomeryPoint::mul_base_clamped(client_secret);
 
         // fill exchange.
@@ -228,7 +228,7 @@ mod tests {
             shared_secret: None,
         };
         let mut exchange = Exchange::new(b"client", b"server");
-        let peer = MontgomeryPoint::mul_base_clamped(rand::random::<[u8; 32]>());
+        let peer = MontgomeryPoint::mul_base_clamped(crate::keys::key::random_array::<32>());
         kex.server_dh(&mut exchange, &kex_ecdh_init(peer.0)).unwrap();
     }
 }

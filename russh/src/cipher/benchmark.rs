@@ -4,7 +4,7 @@ use rand_core::TryRng;
 use std::hint;
 
 pub fn bench(c: &mut Criterion) {
-    let mut rand_generator = hint::black_box(rand::rng());
+    let mut rand_generator = hint::black_box(crate::keys::key::AwsLcRng);
 
     let mut packet_length = hint::black_box(vec![0u8; 4]);
 

@@ -1,4 +1,3 @@
-use rand::rng;
 // Copyright 2016 Pierre-Étienne Meunier
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -68,9 +67,48 @@ pub fn parse_public_key(mut p: &[u8]) -> Result<PublicKey, Error> {
 }
 
 /// Obtain a cryptographic-safe random number generator.
-pub fn safe_rng() -> impl rand::CryptoRng {
-    rng()
+pub fn safe_rng() -> impl rand_core::CryptoRng {
+    AwsLcRng
 }
+
+/// Fill `dest` from AWS-LC's random number generator.
+pub(crate) fn fill_random(dest: &mut [u8]) {
+    // AWS-LC's RAND_bytes aborts the process rather than return failure, so
+    // the error path is unreachable in practice.
+    #[allow(clippy::expect_used)]
+    aws_lc_rs::rand::fill(dest).expect("AWS-LC random number generator failed");
+}
+
+/// Random bytes from AWS-LC, as a fixed-size array.
+pub(crate) fn random_array<const N: usize>() -> [u8; N] {
+    let mut out = [0u8; N];
+    fill_random(&mut out);
+    out
+}
+
+/// A [`rand_core`] generator backed by AWS-LC, for APIs (key generation,
+/// certificate nonces) that take a caller-supplied RNG.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AwsLcRng;
+
+impl rand_core::TryRng for AwsLcRng {
+    type Error = core::convert::Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        Ok(u32::from_le_bytes(random_array()))
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        Ok(u64::from_le_bytes(random_array()))
+    }
+
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Self::Error> {
+        fill_random(dest);
+        Ok(())
+    }
+}
+
+impl rand_core::TryCryptoRng for AwsLcRng {}
 
 mod private_key_with_hash_alg {
     use std::ops::Deref;

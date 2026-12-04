@@ -106,7 +106,7 @@ where
                 .map_err(|_| crate::Error::Inconsistent)?
         };
 
-        let server_secret = elliptic_curve::ecdh::EphemeralSecret::<C>::generate_from_rng(&mut rand::rng());
+        let server_secret = elliptic_curve::ecdh::EphemeralSecret::<C>::generate_from_rng(&mut crate::keys::key::AwsLcRng);
         let server_pubkey = server_secret.public_key();
 
         // fill exchange.
@@ -125,7 +125,7 @@ where
         client_ephemeral: &mut Vec<u8>,
         writer: &mut impl Writer,
     ) -> Result<(), crate::Error> {
-        let client_secret = elliptic_curve::ecdh::EphemeralSecret::<C>::generate_from_rng(&mut rand::rng());
+        let client_secret = elliptic_curve::ecdh::EphemeralSecret::<C>::generate_from_rng(&mut crate::keys::key::AwsLcRng);
         let client_pubkey = client_secret.public_key();
 
         // fill exchange.

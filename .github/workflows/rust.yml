@@ -58,25 +58,6 @@ jobs:
       - name: Build (all features enabled)
         run: cargo --locked build --verbose --all-features
 
-  Build-WASM:
-    name: Build-WASM
-    runs-on: ubuntu-26.04
-    permissions:
-      contents: read # to check out the repository
-
-    steps:
-      - uses: actions/checkout@v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Install target
-        run: |
-          rustup toolchain add 1.89.0
-          rustup target add --toolchain 1.89.0 wasm32-wasip1
-
-      - name: Build (WASM-compatible features)
-        run: cargo +1.89.0 --locked build --verbose --target wasm32-wasip1 --no-default-features --features flate2,ring,aes-cbc,aes-gcm,dh-group,ecdsa,ml-kem -p russh
-
   Formatting:
     name: Formatting
     runs-on: ubuntu-26.04

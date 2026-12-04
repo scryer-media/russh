@@ -17,7 +17,6 @@
 
 use std::convert::TryInto;
 
-#[cfg(feature = "aws-lc-rs")]
 use aws_lc_rs::{
     aead::{
         Aad, Algorithm, BoundKey, NONCE_LEN, Nonce as AeadNonce, NonceSequence,
@@ -26,14 +25,6 @@ use aws_lc_rs::{
     error::Unspecified,
 };
 use rand_core::Rng;
-#[cfg(all(not(feature = "aws-lc-rs"), feature = "ring"))]
-use ring::{
-    aead::{
-        Aad, Algorithm, BoundKey, NONCE_LEN, Nonce as AeadNonce, NonceSequence,
-        OpeningKey as AeadOpeningKey, SealingKey as AeadSealingKey, UnboundKey,
-    },
-    error::Unspecified,
-};
 
 use super::super::Error;
 use crate::keys::key::safe_rng;

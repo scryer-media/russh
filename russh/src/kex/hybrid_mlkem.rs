@@ -89,9 +89,9 @@ impl KexAlgorithmImplementor for MlKem768X25519Kex {
         let mut c_pk1 = MontgomeryPoint([0; 32]);
         c_pk1.0.copy_from_slice(c_pk1_bytes);
 
-        let (s_ct2, k_pq_shared_secret) = c_pk2.encapsulate_with_rng(&mut rand::rng());
+        let (s_ct2, k_pq_shared_secret) = c_pk2.encapsulate_with_rng(&mut crate::keys::key::AwsLcRng);
 
-        let s_secret = rand::random::<[u8; 32]>();
+        let s_secret = crate::keys::key::random_array::<32>();
         let s_pk1 = MontgomeryPoint::mul_base_clamped(s_secret);
 
         let k_cl = c_pk1.mul_clamped(s_secret);
@@ -117,9 +117,9 @@ impl KexAlgorithmImplementor for MlKem768X25519Kex {
         client_ephemeral: &mut Vec<u8>,
         writer: &mut impl Writer,
     ) -> Result<(), Error> {
-        let (mlkem_sk, mlkem_pk) = MlKem768::generate_keypair_from_rng(&mut rand::rng());
+        let (mlkem_sk, mlkem_pk) = MlKem768::generate_keypair_from_rng(&mut crate::keys::key::AwsLcRng);
 
-        let x25519_secret = rand::random::<[u8; 32]>();
+        let x25519_secret = crate::keys::key::random_array::<32>();
         let x25519_pk = MontgomeryPoint::mul_base_clamped(x25519_secret);
 
         client_ephemeral.clear();
