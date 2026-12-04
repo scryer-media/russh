@@ -5,17 +5,11 @@ use std::marker::PhantomData;
 #[cfg(feature = "dh-group")]
 use byteorder::{BigEndian, ByteOrder};
 #[cfg(feature = "dh-group")]
-use digest::Digest;
-#[cfg(feature = "dh-group")]
 use groups::DH;
 #[cfg(feature = "dh-group")]
 use log::{error, trace};
 #[cfg(feature = "dh-group")]
 use num_bigint::BigUint;
-#[cfg(feature = "dh-group")]
-use sha1::Sha1;
-#[cfg(feature = "dh-group")]
-use sha2::{Sha256, Sha512};
 use ssh_encoding::{Decode, Encode, Reader, Writer};
 
 #[cfg(feature = "dh-group")]
@@ -23,7 +17,10 @@ use self::groups::{
     DhGroup, DH_GROUP1, DH_GROUP14, DH_GROUP15, DH_GROUP16, DH_GROUP17, DH_GROUP18,
 };
 #[cfg(feature = "dh-group")]
-use super::{compute_keys, KexAlgorithm, KexAlgorithmImplementor, KexType, SharedSecret};
+use super::{
+    compute_keys, KexAlgorithm, KexAlgorithmImplementor, KexHash, KexType, SharedSecret, Sha1,
+    Sha256, Sha512,
+};
 use crate::client::GexParams;
 #[cfg(feature = "dh-group")]
 use crate::session::Exchange;
@@ -123,7 +120,7 @@ impl KexType for DhGroup16Sha512KexType {
 
 #[cfg(feature = "dh-group")]
 #[doc(hidden)]
-pub(crate) struct DhGroupKex<D: Digest> {
+pub(crate) struct DhGroupKex<D: KexHash> {
     dh: Option<DH>,
     shared_secret: Option<Vec<u8>>,
     is_dh_gex: bool,
@@ -131,7 +128,7 @@ pub(crate) struct DhGroupKex<D: Digest> {
 }
 
 #[cfg(feature = "dh-group")]
-impl<D: Digest> DhGroupKex<D> {
+impl<D: KexHash> DhGroupKex<D> {
     pub(crate) fn new(group: Option<&DhGroup>) -> DhGroupKex<D> {
         DhGroupKex {
             dh: group.map(DH::new),
@@ -143,7 +140,7 @@ impl<D: Digest> DhGroupKex<D> {
 }
 
 #[cfg(feature = "dh-group")]
-impl<D: Digest> std::fmt::Debug for DhGroupKex<D> {
+impl<D: KexHash> std::fmt::Debug for DhGroupKex<D> {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(
             f,
@@ -166,7 +163,7 @@ pub(crate) fn biguint_to_mpint(biguint: &BigUint) -> Vec<u8> {
 }
 
 #[cfg(feature = "dh-group")]
-impl<D: Digest> KexAlgorithmImplementor for DhGroupKex<D> {
+impl<D: KexHash> KexAlgorithmImplementor for DhGroupKex<D> {
     fn skip_exchange(&self) -> bool {
         false
     }
@@ -332,10 +329,7 @@ impl<D: Digest> KexAlgorithmImplementor for DhGroupKex<D> {
             shared.encode(buffer)?;
         }
 
-        let mut hasher = D::new();
-        hasher.update(&buffer);
-
-        Ok(hasher.finalize().to_vec())
+        Ok(super::hash::<D>(buffer).as_ref().to_vec())
     }
 
     fn compute_keys(

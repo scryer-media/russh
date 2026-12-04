@@ -37,7 +37,6 @@ use dh::{
     DhGroup14Sha256KexType, DhGroup15Sha512KexType, DhGroup16Sha512KexType, DhGroup17Sha512KexType,
     DhGroup18Sha512KexType,
 };
-use digest::Digest;
 #[cfg(feature = "ecdsa")]
 use ecdh_nistp::{EcdhNistP256KexType, EcdhNistP384KexType, EcdhNistP521KexType};
 use enum_dispatch::enum_dispatch;
@@ -145,18 +144,18 @@ pub(crate) enum KexProgress<T> {
 #[enum_dispatch(KexAlgorithmImplementor)]
 pub(crate) enum KexAlgorithm {
     #[cfg(feature = "dh-group")]
-    DhGroupKexSha1(dh::DhGroupKex<sha1::Sha1>),
+    DhGroupKexSha1(dh::DhGroupKex<Sha1>),
     #[cfg(feature = "dh-group")]
-    DhGroupKexSha256(dh::DhGroupKex<sha2::Sha256>),
+    DhGroupKexSha256(dh::DhGroupKex<Sha256>),
     #[cfg(feature = "dh-group")]
-    DhGroupKexSha512(dh::DhGroupKex<sha2::Sha512>),
+    DhGroupKexSha512(dh::DhGroupKex<Sha512>),
     Curve25519Kex(curve25519::Curve25519Kex),
     #[cfg(feature = "ecdsa")]
-    EcdhNistP256Kex(ecdh_nistp::EcdhNistPKex<NistP256, sha2::Sha256>),
+    EcdhNistP256Kex(ecdh_nistp::EcdhNistPKex<NistP256, Sha256>),
     #[cfg(feature = "ecdsa")]
-    EcdhNistP384Kex(ecdh_nistp::EcdhNistPKex<NistP384, sha2::Sha384>),
+    EcdhNistP384Kex(ecdh_nistp::EcdhNistPKex<NistP384, Sha384>),
     #[cfg(feature = "ecdsa")]
-    EcdhNistP521Kex(ecdh_nistp::EcdhNistPKex<NistP521, sha2::Sha512>),
+    EcdhNistP521Kex(ecdh_nistp::EcdhNistPKex<NistP521, Sha512>),
     #[cfg(feature = "ml-kem")]
     MlKem768X25519Kex(hybrid_mlkem::MlKem768X25519Kex),
     None(none::NoneKexAlgorithm),
@@ -439,7 +438,39 @@ impl SharedSecret {
     }
 }
 
-pub(crate) fn compute_keys<D: Digest>(
+/// The hash a key exchange method names (`-sha256`, `-sha512`, ...), for its
+/// exchange hash and key derivation.
+pub(crate) trait KexHash {
+    const ALGORITHM: &'static aws_lc_rs::digest::Algorithm;
+}
+
+#[cfg_attr(not(feature = "dh-group"), allow(dead_code))]
+pub(crate) struct Sha1;
+pub(crate) struct Sha256;
+#[cfg_attr(not(feature = "ecdsa"), allow(dead_code))]
+pub(crate) struct Sha384;
+#[cfg_attr(not(any(feature = "dh-group", feature = "ecdsa")), allow(dead_code))]
+pub(crate) struct Sha512;
+
+impl KexHash for Sha1 {
+    const ALGORITHM: &'static aws_lc_rs::digest::Algorithm =
+        &aws_lc_rs::digest::SHA1_FOR_LEGACY_USE_ONLY;
+}
+impl KexHash for Sha256 {
+    const ALGORITHM: &'static aws_lc_rs::digest::Algorithm = &aws_lc_rs::digest::SHA256;
+}
+impl KexHash for Sha384 {
+    const ALGORITHM: &'static aws_lc_rs::digest::Algorithm = &aws_lc_rs::digest::SHA384;
+}
+impl KexHash for Sha512 {
+    const ALGORITHM: &'static aws_lc_rs::digest::Algorithm = &aws_lc_rs::digest::SHA512;
+}
+
+pub(crate) fn hash<D: KexHash>(data: &[u8]) -> aws_lc_rs::digest::Digest {
+    aws_lc_rs::digest::digest(D::ALGORITHM, data)
+}
+
+pub(crate) fn compute_keys<D: KexHash>(
     shared_secret: Option<&SharedSecret>,
     session_id: &[u8],
     exchange_hash: &[u8],
@@ -469,12 +500,7 @@ pub(crate) fn compute_keys<D: Digest>(
                         buffer.extend(exchange_hash.as_ref());
                         buffer.push(c);
                         buffer.extend(session_id.as_ref());
-                        let hash = {
-                            let mut hasher = D::new();
-                            hasher.update(&buffer[..]);
-                            hasher.finalize()
-                        };
-                        key.extend(hash.as_ref());
+                        key.extend(hash::<D>(&buffer[..]).as_ref());
 
                         while key.len() < len {
                             // extend.
@@ -484,12 +510,7 @@ pub(crate) fn compute_keys<D: Digest>(
                             }
                             buffer.extend(exchange_hash.as_ref());
                             buffer.extend(key);
-                            let hash = {
-                                let mut hasher = D::new();
-                                hasher.update(&buffer[..]);
-                                hasher.finalize()
-                            };
-                            key.extend(hash.as_ref());
+                            key.extend(hash::<D>(&buffer[..]).as_ref());
                         }
 
                         key.resize(len);
