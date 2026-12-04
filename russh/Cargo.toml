@@ -20,42 +20,35 @@ name = "ciphers"
 harness = false
 
 [dependencies]
-aes.workspace = true
 aws-lc-rs = { version = "1.19", optional = true, default-features = false, features = [
     "alloc",
     "aws-lc-sys",
 ] }
+# Only for scrypt, which aws-lc-rs does not expose.
+aws-lc-sys = { version = "0.47", default-features = false }
 bitflags = "2.0"
-block-padding = { version = "0.4" }
 byteorder.workspace = true
 bytes.workspace = true
-cbc = { version = "0.2" }
-cipher = "0.5.1" # only pinned due to a cargo-minimal-versions failure in 0.5.0
 criterion = { version = "0.7", optional = true, features = ["html_reports"] }
 crypto-bigint = { version = "0.7.3", features = ["alloc"], optional = true }
 data-encoding = "2.3"
 delegate.workspace = true
-der = "0.8"
-digest.workspace = true
+der = { version = "0.8", optional = true }
 ecdsa = { version = "0.17", optional = true }
-ed25519-dalek = { version = "3", features = ["alloc", "rand_core", "pkcs8"] }
 elliptic-curve = { version = "0.14", features = ["ecdh"], optional = true }
 enum_dispatch = "0.3.13"
 flate2 = { version = "1.0.15", optional = true }
 futures.workspace = true
 ghash = "0.6.0" # only pinned due to a cargo-minimal-versions failure in 0.6.0-rc.3
 hex-literal = "1"
-inout = { version = "0.2" }
 log.workspace = true
 md5 = { version = "0.8", optional = true }
 num-bigint = { version = "0.5", features = ["rand_0_10"], optional = true }
 p256 = { version = "0.14", features = ["ecdh"], optional = true }
 p384 = { version = "0.14", features = ["ecdh"], optional = true }
 p521 = { version = "0.14", features = ["ecdh"], optional = true }
-pbkdf2 = "0.13"
 pkcs1 = { version = "0.8", optional = true }
-pkcs5 = "0.8"
-pkcs8 = { version = "0.11", features = ["encryption", "std"] }
+pkcs8 = { version = "0.11", features = ["std"], optional = true }
 polyval = "0.7.1" # only pinned due to a cargo-minimal-versions failure in 0.7.0
 rand_core = { version = "0.10.0" }
 rsa = { version = "0.10", optional = true }
@@ -63,15 +56,10 @@ russh-cryptovec = { version = "0.62.0", path = "../cryptovec", features = [
     "ssh-encoding",
 ] }
 russh-util = { version = "0.52.0", path = "../russh-util" }
-salsa20 = "0.11.0"
-scrypt = "0.12.0"
 sec1 = { version = "0.8", features = ["der"], optional = true }
-sha2.workspace = true
 signature.workspace = true
-spki = "0.8"
 ssh-encoding.workspace = true
 ssh-key.workspace = true
-subtle = "2.4"
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "sync", "time"] }
 typenum = "1.17"
@@ -84,6 +72,7 @@ clap = { version = "4", features = ["derive"] }
 # Reference implementations the AWS-LC key exchange is cross-checked against.
 curve25519-dalek = "5"
 ml-kem = "0.3"
+sha2.workspace = true
 env_logger.workspace = true
 rand.workspace = true
 ratatui = "0.30"
@@ -118,7 +107,7 @@ aws-lc-rs = ["dep:aws-lc-rs"]
 des = ["aws-lc-rs/legacy-des", "aes-cbc"]
 # Danger: DSA algorithm is insecure.
 dsa = ["ssh-key/dsa"]
-rsa = ["dep:rsa", "dep:pkcs1", "dep:crypto-bigint", "dep:md5", "ssh-key/rsa"]
+rsa = ["dep:rsa", "dep:pkcs1", "dep:pkcs8", "dep:crypto-bigint", "dep:md5", "ssh-key/rsa"]
 serde = ["ssh-key/serde"]
 
 # Algorithm groups. All are on by default; turning one off drops its algorithms
@@ -135,11 +124,13 @@ dh-group = ["dep:num-bigint"]
 # ECDSA host/user keys and `ecdh-sha2-nistp*` key exchange.
 ecdsa = [
   "dep:crypto-bigint",
+  "dep:der",
   "dep:ecdsa",
   "dep:elliptic-curve",
   "dep:p256",
   "dep:p384",
   "dep:p521",
+  "dep:pkcs8",
   "dep:sec1",
   "ssh-key/p256",
   "ssh-key/p384",

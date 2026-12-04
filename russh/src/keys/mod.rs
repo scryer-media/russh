@@ -61,7 +61,6 @@ use std::io::Read;
 use std::path::Path;
 use std::string::FromUtf8Error;
 
-use aes::cipher::inout::PadError;
 use data_encoding::BASE64_MIME;
 use thiserror::Error;
 
@@ -100,9 +99,6 @@ pub enum Error {
         key_type_raw: Vec<u8>,
     },
     /// The type of the key is unsupported
-    #[error("Invalid Ed25519 key data")]
-    Ed25519KeyError(#[from] ed25519_dalek::SignatureError),
-    /// The type of the key is unsupported
     #[cfg(feature = "ecdsa")]
     #[error("Invalid ECDSA key data")]
     EcdsaKeyError(#[from] p256::elliptic_curve::Error),
@@ -118,9 +114,10 @@ pub enum Error {
     /// The server key has changed
     #[error("The server key changed at line {}", line)]
     KeyChanged { line: usize },
-    /// The key uses an unsupported algorithm
+    /// The key uses an unsupported algorithm, named by its OID in
+    /// dotted-decimal form
     #[error("Unknown key algorithm: {0}")]
-    UnknownAlgorithm(::pkcs8::ObjectIdentifier),
+    UnknownAlgorithm(String),
     /// Index out of bounds
     #[error("Index out of bounds")]
     IndexOutOfBounds,
@@ -143,21 +140,15 @@ pub enum Error {
     #[error("Rsa: {0}")]
     Rsa(#[from] rsa::Error),
 
-    #[error(transparent)]
-    Pad(#[from] PadError),
-
-    #[error(transparent)]
-    Unpad(#[from] aes::cipher::block_padding::Error),
-
     #[error("Base64 decoding error: {0}")]
     Decode(#[from] data_encoding::DecodeError),
+    #[cfg(feature = "ecdsa")]
     #[error("Der: {0}")]
     Der(#[from] der::Error),
-    #[error("Spki: {0}")]
-    Spki(#[from] spki::Error),
     #[cfg(feature = "rsa")]
     #[error("Pkcs1: {0}")]
     Pkcs1(#[from] pkcs1::Error),
+    #[cfg(any(feature = "rsa", feature = "ecdsa"))]
     #[error("Pkcs8: {0}")]
     Pkcs8(#[from] ::pkcs8::Error),
     #[cfg(feature = "ecdsa")]

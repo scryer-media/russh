@@ -6,7 +6,9 @@ use ssh_key::PrivateKey;
 use super::is_base64_char;
 use crate::keys::Error;
 
+mod der;
 pub mod openssh;
+mod pbes2;
 
 #[cfg(test)]
 mod tests;

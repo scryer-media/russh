@@ -1,5 +1,7 @@
-use aes::*;
+use aws_lc_rs::cipher::{AES_128, DecryptionContext, PaddedBlockDecryptingKey, UnboundCipherKey};
+use aws_lc_rs::iv::FixedLength;
 use ssh_key::PrivateKey;
+use zeroize::Zeroizing;
 
 use super::Encryption;
 use crate::keys::Error;
@@ -11,36 +13,30 @@ pub fn decode_pkcs5(
     password: Option<&str>,
     enc: Encryption,
 ) -> Result<PrivateKey, Error> {
-    use aes::cipher::{block_padding::Pkcs7, BlockModeDecrypt, KeyIvInit};
+    let Some(pass) = password else {
+        return Err(Error::KeyIsEncrypted);
+    };
+    let sec = match enc {
+        Encryption::Aes128Cbc(ref iv) => {
+            // OpenSSL's EVP_BytesToKey with MD5, one round: the key is
+            // MD5(password || first 8 bytes of the IV).
+            let mut c = md5::Context::new();
+            c.consume(pass.as_bytes());
+            c.consume(iv.get(..8).ok_or(Error::CouldNotReadKey)?);
+            let key = Zeroizing::new(c.finalize().0);
 
-    if let Some(pass) = password {
-        let sec = match enc {
-            Encryption::Aes128Cbc(ref iv) => {
-                let mut c = md5::Context::new();
-                c.consume(pass.as_bytes());
-                c.consume(&iv[..8]);
-                let md5 = c.finalize();
-
-                #[allow(clippy::unwrap_used)] // AES parameters are static
-                let c = cbc::Decryptor::<Aes128>::new_from_slices(&md5.0, &iv[..]).unwrap();
-                let mut dec = secret.to_vec();
-                c.decrypt_padded::<Pkcs7>(&mut dec)?.to_vec()
-            }
-            Encryption::Aes256Cbc(_) => unimplemented!(),
-        };
-        // TODO: presumably pkcs5 could contain non-RSA keys?
-        #[cfg(feature = "rsa")]
-        {
-            super::decode_rsa_pkcs1_der(&sec).map(Into::into)
+            let key = UnboundCipherKey::new(&AES_128, &key[..])
+                .and_then(PaddedBlockDecryptingKey::cbc_pkcs7)
+                .map_err(|_| Error::InvalidParameters)?;
+            let mut dec = Zeroizing::new(secret.to_vec());
+            let len = key
+                .decrypt(&mut dec, DecryptionContext::Iv128(FixedLength::from(*iv)))
+                .map_err(|_| Error::KeyIsCorrupt)?
+                .len();
+            dec.truncate(len);
+            dec
         }
-        #[cfg(not(feature = "rsa"))]
-        {
-            Err(Error::UnsupportedKeyType {
-                key_type_string: "RSA".to_string(),
-                key_type_raw: vec![],
-            })
-        }
-    } else {
-        Err(Error::KeyIsEncrypted)
-    }
+        Encryption::Aes256Cbc(_) => return Err(Error::InvalidParameters),
+    };
+    super::decode_rsa_pkcs1_der(&sec).map(Into::into)
 }
