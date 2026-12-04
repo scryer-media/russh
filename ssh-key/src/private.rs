@@ -99,6 +99,8 @@ mod dsa;
 mod ecdsa;
 mod ed25519;
 mod keypair;
+#[cfg(feature = "mldsa44-ed25519")]
+mod mldsa44_ed25519;
 #[cfg(feature = "alloc")]
 mod opaque;
 #[cfg(feature = "alloc")]
@@ -128,6 +130,9 @@ pub use self::ecdsa::{EcdsaKeypair, EcdsaPrivateKey};
 
 #[cfg(all(feature = "alloc", feature = "ecdsa"))]
 pub use self::sk::SkEcdsaSha2NistP256;
+
+#[cfg(feature = "mldsa44-ed25519")]
+pub use self::mldsa44_ed25519::MlDsa44Ed25519Keypair;
 
 use crate::cipher::Tag;
 use crate::{Algorithm, Cipher, Error, Fingerprint, HashAlg, Kdf, PublicKey, Result, public};
@@ -615,6 +620,8 @@ impl PrivateKey {
             Algorithm::Ecdsa { curve } => KeypairData::from(EcdsaKeypair::random(rng, curve)?),
             #[cfg(feature = "ed25519")]
             Algorithm::Ed25519 => KeypairData::from(Ed25519Keypair::random(rng)),
+            #[cfg(feature = "mldsa44-ed25519")]
+            Algorithm::MlDsa44Ed25519 => KeypairData::from(MlDsa44Ed25519Keypair::random(rng)?),
             #[cfg(feature = "rsa")]
             Algorithm::Rsa { .. } => {
                 KeypairData::from(RsaKeypair::random(rng, DEFAULT_RSA_KEY_SIZE)?)

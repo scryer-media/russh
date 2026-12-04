@@ -139,6 +139,8 @@ mod comment;
 mod dot_ssh;
 #[cfg(feature = "ed25519")]
 mod ed25519;
+#[cfg(feature = "mldsa44-ed25519")]
+mod mldsa44_ed25519;
 #[cfg(feature = "ppk")]
 mod ppk;
 #[cfg(feature = "alloc")]

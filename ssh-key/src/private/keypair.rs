@@ -17,6 +17,9 @@ use super::EcdsaKeypair;
 #[cfg(all(feature = "alloc", feature = "ecdsa"))]
 use super::SkEcdsaSha2NistP256;
 
+#[cfg(feature = "mldsa44-ed25519")]
+use super::MlDsa44Ed25519Keypair;
+
 /// Private key data: digital signature key pairs.
 ///
 /// SSH private keys contain pairs of public and private keys for various
@@ -56,6 +59,10 @@ pub enum KeypairData {
     #[cfg(feature = "alloc")]
     SkEd25519(SkEd25519),
 
+    /// ML-DSA-44 + Ed25519 composite keypair.
+    #[cfg(feature = "mldsa44-ed25519")]
+    MlDsa44Ed25519(MlDsa44Ed25519Keypair),
+
     /// Opaque keypair.
     #[cfg(feature = "alloc")]
     Other(OpaqueKeypair),
@@ -81,6 +88,8 @@ impl KeypairData {
             Self::SkEcdsaSha2NistP256(_) => Algorithm::SkEcdsaSha2NistP256,
             #[cfg(feature = "alloc")]
             Self::SkEd25519(_) => Algorithm::SkEd25519,
+            #[cfg(feature = "mldsa44-ed25519")]
+            Self::MlDsa44Ed25519(_) => Algorithm::MlDsa44Ed25519,
             #[cfg(feature = "alloc")]
             Self::Other(key) => key.algorithm(),
         })
@@ -152,6 +161,16 @@ impl KeypairData {
     pub fn sk_ed25519(&self) -> Option<&SkEd25519> {
         match self {
             Self::SkEd25519(sk) => Some(sk),
+            _ => None,
+        }
+    }
+
+    /// Get ML-DSA-44 + Ed25519 composite keypair if this key is the correct type.
+    #[cfg(feature = "mldsa44-ed25519")]
+    #[must_use]
+    pub fn mldsa44_ed25519(&self) -> Option<&MlDsa44Ed25519Keypair> {
+        match self {
+            Self::MlDsa44Ed25519(key) => Some(key),
             _ => None,
         }
     }
@@ -247,6 +266,8 @@ impl KeypairData {
             Self::SkEcdsaSha2NistP256(sk) => sk.key_handle(),
             #[cfg(feature = "alloc")]
             Self::SkEd25519(sk) => sk.key_handle(),
+            #[cfg(feature = "mldsa44-ed25519")]
+            Self::MlDsa44Ed25519(key) => key.private_bytes().as_slice(),
             #[cfg(feature = "alloc")]
             Self::Other(key) => key.private.as_ref(),
         };
@@ -284,6 +305,10 @@ impl KeypairData {
             }
             #[cfg(feature = "alloc")]
             Algorithm::SkEd25519 => SkEd25519::decode(reader).map(Self::SkEd25519),
+            #[cfg(feature = "mldsa44-ed25519")]
+            Algorithm::MlDsa44Ed25519 => {
+                MlDsa44Ed25519Keypair::decode(reader).map(Self::MlDsa44Ed25519)
+            }
             #[cfg(feature = "alloc")]
             algorithm @ Algorithm::Other(_) => {
                 OpaqueKeypair::decode_as(reader, algorithm).map(Self::Other)
@@ -319,6 +344,8 @@ impl CtEq for KeypairData {
                 // The key structs contain all public data.
                 Choice::from(u8::from(a == b))
             }
+            #[cfg(feature = "mldsa44-ed25519")]
+            (Self::MlDsa44Ed25519(a), Self::MlDsa44Ed25519(b)) => a.ct_eq(b),
             #[cfg(feature = "alloc")]
             (Self::Other(a), Self::Other(b)) => a.ct_eq(b),
             #[allow(unreachable_patterns)]
@@ -367,6 +394,8 @@ impl Encode for KeypairData {
             Self::SkEcdsaSha2NistP256(sk) => sk.encoded_len()?,
             #[cfg(feature = "alloc")]
             Self::SkEd25519(sk) => sk.encoded_len()?,
+            #[cfg(feature = "mldsa44-ed25519")]
+            Self::MlDsa44Ed25519(key) => key.encoded_len()?,
             #[cfg(feature = "alloc")]
             Self::Other(key) => key.encoded_len()?,
         };
@@ -393,6 +422,8 @@ impl Encode for KeypairData {
             Self::SkEcdsaSha2NistP256(sk) => sk.encode(writer)?,
             #[cfg(feature = "alloc")]
             Self::SkEd25519(sk) => sk.encode(writer)?,
+            #[cfg(feature = "mldsa44-ed25519")]
+            Self::MlDsa44Ed25519(key) => key.encode(writer)?,
             #[cfg(feature = "alloc")]
             Self::Other(key) => key.encode(writer)?,
         }
@@ -421,6 +452,8 @@ impl TryFrom<&KeypairData> for public::KeyData {
             }
             #[cfg(feature = "alloc")]
             KeypairData::SkEd25519(sk) => public::KeyData::SkEd25519(sk.public().clone()),
+            #[cfg(feature = "mldsa44-ed25519")]
+            KeypairData::MlDsa44Ed25519(key) => public::KeyData::MlDsa44Ed25519(key.into()),
             #[cfg(feature = "alloc")]
             KeypairData::Other(key) => public::KeyData::Other(key.into()),
         })
@@ -458,6 +491,13 @@ impl From<RsaKeypair> for KeypairData {
 impl From<SkEcdsaSha2NistP256> for KeypairData {
     fn from(keypair: SkEcdsaSha2NistP256) -> KeypairData {
         Self::SkEcdsaSha2NistP256(keypair)
+    }
+}
+
+#[cfg(feature = "mldsa44-ed25519")]
+impl From<MlDsa44Ed25519Keypair> for KeypairData {
+    fn from(keypair: MlDsa44Ed25519Keypair) -> KeypairData {
+        Self::MlDsa44Ed25519(keypair)
     }
 }
 

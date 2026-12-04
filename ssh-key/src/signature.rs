@@ -43,6 +43,12 @@ const ED25519_SIGNATURE_SIZE: usize = 64;
 const SK_SIGNATURE_TRAILER_SIZE: usize = 5; // flags(u8), counter(u32)
 const SK_ED25519_SIGNATURE_SIZE: usize = ED25519_SIGNATURE_SIZE + SK_SIGNATURE_TRAILER_SIZE;
 
+#[cfg(feature = "mldsa44-ed25519")]
+use crate::{
+    mldsa44_ed25519::SIGNATURE_SIZE as MLDSA44_ED25519_SIGNATURE_SIZE,
+    private::MlDsa44Ed25519Keypair, public::MlDsa44Ed25519PublicKey,
+};
+
 /// Trait for signing keys which produce a [`Signature`].
 ///
 /// This trait is automatically impl'd for any types which impl the
@@ -111,6 +117,8 @@ impl Signature {
             Algorithm::Ed25519 if data.len() == ED25519_SIGNATURE_SIZE => (),
             Algorithm::SkEd25519 if data.len() == SK_ED25519_SIGNATURE_SIZE => (),
             Algorithm::SkEcdsaSha2NistP256 => ecdsa_sig_size(&data, EcdsaCurve::NistP256, true)?,
+            #[cfg(feature = "mldsa44-ed25519")]
+            Algorithm::MlDsa44Ed25519 if data.len() == MLDSA44_ED25519_SIGNATURE_SIZE => (),
             Algorithm::Rsa { .. } => (),
             Algorithm::Other(_) if !data.is_empty() => (),
             _ => return Err(encoding::Error::Length.into()),
@@ -293,6 +301,8 @@ impl Signer<Signature> for private::KeypairData {
             Self::Ed25519(keypair) => keypair.try_sign(message),
             #[cfg(feature = "rsa")]
             Self::Rsa(keypair) => keypair.try_sign(message),
+            #[cfg(feature = "mldsa44-ed25519")]
+            Self::MlDsa44Ed25519(keypair) => keypair.try_sign(message),
             _ => Err(self.algorithm()?.unsupported_error().into()),
         }
     }
@@ -320,8 +330,33 @@ impl Verifier<Signature> for public::KeyData {
             Self::SkEcdsaSha2NistP256(pk) => pk.verify(message, signature),
             #[cfg(feature = "rsa")]
             Self::Rsa(pk) => pk.verify(message, signature),
+            #[cfg(feature = "mldsa44-ed25519")]
+            Self::MlDsa44Ed25519(pk) => pk.verify(message, signature),
             #[allow(unreachable_patterns)]
             _ => Err(self.algorithm().unsupported_error().into()),
+        }
+    }
+}
+
+#[cfg(feature = "mldsa44-ed25519")]
+impl Signer<Signature> for MlDsa44Ed25519Keypair {
+    fn try_sign(&self, message: &[u8]) -> signature::Result<Signature> {
+        Ok(Signature {
+            algorithm: Algorithm::MlDsa44Ed25519,
+            data: self.sign_raw(message)?,
+        })
+    }
+}
+
+#[cfg(feature = "mldsa44-ed25519")]
+impl Verifier<Signature> for MlDsa44Ed25519PublicKey {
+    fn verify(&self, message: &[u8], signature: &Signature) -> signature::Result<()> {
+        match signature.algorithm {
+            Algorithm::MlDsa44Ed25519 => {
+                crate::mldsa44_ed25519::verify(self.as_bytes(), message, b"", signature.as_bytes())
+                    .map_err(|_| signature::Error::new())
+            }
+            _ => Err(Error::AlgorithmUnknown.into()),
         }
     }
 }

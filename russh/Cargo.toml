@@ -36,7 +36,6 @@ data-encoding = "2.3"
 delegate.workspace = true
 der = { version = "0.8", optional = true }
 ecdsa = { version = "0.17", optional = true }
-ed25519-dalek = { version = "3", optional = true }
 elliptic-curve = { version = "0.14", features = ["ecdh"], optional = true }
 enum_dispatch = "0.3.13"
 flate2 = { version = "1.0.15", optional = true }
@@ -57,7 +56,6 @@ russh-cryptovec = { version = "0.62.0", path = "../cryptovec", features = [
 ] }
 russh-util = { version = "0.52.0", path = "../russh-util" }
 sec1 = { version = "0.8", features = ["der"], optional = true }
-sha2 = { workspace = true, optional = true }
 signature.workspace = true
 ssh-encoding.workspace = true
 ssh-key.workspace = true
@@ -138,9 +136,9 @@ ecdsa = [
 # `mlkem768x25519-sha256` post-quantum hybrid key exchange.
 ml-kem = []
 
-# `ssh-mldsa44-ed25519` (ML-DSA-44 + Ed25519 composite) keys and signatures,
-# in `keys::mldsa44_ed25519`. Off by default; uses the aws-lc-rs backend.
-mldsa44-ed25519 = ["aws-lc-rs", "dep:ed25519-dalek", "dep:sha2"]
+# `ssh-mldsa44-ed25519` (ML-DSA-44 + Ed25519 composite) host and user keys.
+# Off by default.
+mldsa44-ed25519 = ["aws-lc-rs", "ssh-key/mldsa44-ed25519"]
 
 _bench = ["dep:criterion"]
 

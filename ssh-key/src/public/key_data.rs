@@ -14,6 +14,9 @@ use {
 #[cfg(feature = "ecdsa")]
 use super::{EcdsaPublicKey, SkEcdsaSha2NistP256};
 
+#[cfg(feature = "mldsa44-ed25519")]
+use super::MlDsa44Ed25519PublicKey;
+
 /// Public key data.
 #[derive(Clone, Debug, Eq, Hash, PartialEq, PartialOrd, Ord)]
 #[non_exhaustive]
@@ -44,6 +47,10 @@ pub enum KeyData {
     /// [PROTOCOL.u2f]: https://cvsweb.openbsd.org/src/usr.bin/ssh/PROTOCOL.u2f?annotate=HEAD
     SkEd25519(SkEd25519),
 
+    /// ML-DSA-44 + Ed25519 composite public key data.
+    #[cfg(feature = "mldsa44-ed25519")]
+    MlDsa44Ed25519(MlDsa44Ed25519PublicKey),
+
     /// Certificate key as specified in [draft-ietf-sshm-cert].
     ///
     /// [draft-ietf-sshm-cert]: https://www.ietf.org/archive/id/draft-ietf-sshm-cert-01.html
@@ -70,6 +77,8 @@ impl KeyData {
             #[cfg(feature = "ecdsa")]
             Self::SkEcdsaSha2NistP256(_) => Algorithm::SkEcdsaSha2NistP256,
             Self::SkEd25519(_) => Algorithm::SkEd25519,
+            #[cfg(feature = "mldsa44-ed25519")]
+            Self::MlDsa44Ed25519(_) => Algorithm::MlDsa44Ed25519,
             #[cfg(feature = "alloc")]
             Self::Certificate(cert) => cert.algorithm(),
             #[cfg(feature = "alloc")]
@@ -140,6 +149,16 @@ impl KeyData {
     pub fn sk_ed25519(&self) -> Option<&SkEd25519> {
         match self {
             Self::SkEd25519(sk) => Some(sk),
+            _ => None,
+        }
+    }
+
+    /// Get ML-DSA-44 + Ed25519 composite public key if this key is the correct type.
+    #[cfg(feature = "mldsa44-ed25519")]
+    #[must_use]
+    pub fn mldsa44_ed25519(&self) -> Option<&MlDsa44Ed25519PublicKey> {
+        match self {
+            Self::MlDsa44Ed25519(key) => Some(key),
             _ => None,
         }
     }
@@ -251,6 +270,10 @@ impl KeyData {
                 SkEcdsaSha2NistP256::decode(reader).map(Self::SkEcdsaSha2NistP256)
             }
             Algorithm::SkEd25519 => SkEd25519::decode(reader).map(Self::SkEd25519),
+            #[cfg(feature = "mldsa44-ed25519")]
+            Algorithm::MlDsa44Ed25519 => {
+                MlDsa44Ed25519PublicKey::decode(reader).map(Self::MlDsa44Ed25519)
+            }
             #[cfg(feature = "alloc")]
             Algorithm::Other(_) => OpaquePublicKey::decode_as(reader, algorithm).map(Self::Other),
             #[allow(unreachable_patterns)]
@@ -281,6 +304,8 @@ impl KeyData {
             #[cfg(feature = "ecdsa")]
             Self::SkEcdsaSha2NistP256(sk) => sk.encoded_len(),
             Self::SkEd25519(sk) => sk.encoded_len(),
+            #[cfg(feature = "mldsa44-ed25519")]
+            Self::MlDsa44Ed25519(key) => key.encoded_len(),
             #[cfg(feature = "alloc")]
             Self::Certificate(cert) => cert.encoded_len(),
             #[cfg(feature = "alloc")]
@@ -301,6 +326,8 @@ impl KeyData {
             #[cfg(feature = "ecdsa")]
             Self::SkEcdsaSha2NistP256(sk) => sk.encode(writer),
             Self::SkEd25519(sk) => sk.encode(writer),
+            #[cfg(feature = "mldsa44-ed25519")]
+            Self::MlDsa44Ed25519(key) => key.encode(writer),
             #[cfg(feature = "alloc")]
             Self::Certificate(cert) => cert.encode(writer),
             #[cfg(feature = "alloc")]
@@ -388,6 +415,13 @@ impl From<SkEcdsaSha2NistP256> for KeyData {
 impl From<SkEd25519> for KeyData {
     fn from(public_key: SkEd25519) -> KeyData {
         Self::SkEd25519(public_key)
+    }
+}
+
+#[cfg(feature = "mldsa44-ed25519")]
+impl From<MlDsa44Ed25519PublicKey> for KeyData {
+    fn from(public_key: MlDsa44Ed25519PublicKey) -> KeyData {
+        Self::MlDsa44Ed25519(public_key)
     }
 }
 

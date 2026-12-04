@@ -8,6 +8,8 @@ mod dsa;
 mod ecdsa;
 mod ed25519;
 mod key_data;
+#[cfg(feature = "mldsa44-ed25519")]
+mod mldsa44_ed25519;
 #[cfg(feature = "alloc")]
 mod opaque;
 #[cfg(feature = "alloc")]
@@ -16,6 +18,9 @@ mod sk;
 mod ssh_format;
 
 pub use self::{ed25519::Ed25519PublicKey, key_data::KeyData, sk::SkEd25519};
+
+#[cfg(feature = "mldsa44-ed25519")]
+pub use self::mldsa44_ed25519::MlDsa44Ed25519PublicKey;
 
 #[cfg(feature = "alloc")]
 pub use self::{
