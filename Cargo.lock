@@ -2575,7 +2575,6 @@ dependencies = [
  "p521",
  "rand_core 0.10.1",
  "rsa",
- "sec1",
  "serde",
  "sha1",
  "sha2 0.11.1",

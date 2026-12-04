@@ -25,7 +25,10 @@ pub use self::{
 };
 
 #[cfg(feature = "ecdsa")]
-pub use self::{ecdsa::EcdsaPublicKey, sk::SkEcdsaSha2NistP256};
+pub use self::{
+    ecdsa::{EcdsaPublicKey, Sec1Point},
+    sk::SkEcdsaSha2NistP256,
+};
 
 pub(crate) use self::ssh_format::SshFormat;
 

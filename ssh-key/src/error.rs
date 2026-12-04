@@ -49,9 +49,9 @@ pub enum Error {
     /// Cannot perform operation on decrypted private key.
     Decrypted,
 
-    /// ECDSA key encoding errors.
+    /// ECDSA public key is not a well-formed SEC1 point encoding.
     #[cfg(feature = "ecdsa")]
-    Ecdsa(sec1::Error),
+    Ecdsa,
 
     /// Encoding errors.
     Encoding(encoding::Error),
@@ -117,7 +117,7 @@ impl fmt::Display for Error {
             Error::Crypto => write!(f, "cryptographic error"),
             Error::Decrypted => write!(f, "private key is already decrypted"),
             #[cfg(feature = "ecdsa")]
-            Error::Ecdsa(err) => write!(f, "ECDSA encoding error: {err}"),
+            Error::Ecdsa => write!(f, "ECDSA encoding error: point encoding error"),
             Error::Encoding(err) => write!(f, "{err}"),
             Error::Encrypted => write!(f, "private key is encrypted"),
             Error::FormatEncoding => write!(f, "format encoding error"),
@@ -144,8 +144,6 @@ impl fmt::Display for Error {
 impl core::error::Error for Error {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
-            #[cfg(feature = "ecdsa")]
-            Self::Ecdsa(err) => Some(err),
             Self::Encoding(err) => Some(err),
             _ => None,
         }
@@ -230,13 +228,6 @@ impl From<Error> for signature::Error {
 impl From<alloc::string::FromUtf8Error> for Error {
     fn from(err: alloc::string::FromUtf8Error) -> Error {
         Error::Encoding(err.into())
-    }
-}
-
-#[cfg(feature = "ecdsa")]
-impl From<sec1::Error> for Error {
-    fn from(err: sec1::Error) -> Error {
-        Error::Ecdsa(err)
     }
 }
 

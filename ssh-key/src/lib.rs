@@ -165,8 +165,6 @@ pub use crate::dot_ssh::DotSsh;
 pub use getrandom;
 #[cfg(feature = "rand_core")]
 pub use rand_core;
-#[cfg(feature = "ecdsa")]
-pub use sec1;
 #[cfg(feature = "alloc")]
 pub use {
     crate::{

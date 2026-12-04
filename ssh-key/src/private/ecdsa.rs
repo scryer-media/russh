@@ -1,10 +1,10 @@
 //! Elliptic Curve Digital Signature Algorithm (ECDSA) private keys.
 
+use crate::public::Sec1Point;
 use crate::{Algorithm, EcdsaCurve, Error, Result, public::EcdsaPublicKey};
 use core::fmt;
 use ctutils::{Choice, CtEq};
 use encoding::{CheckedSum, Decode, Encode, Reader, Writer};
-use sec1::consts::{U32, U48, U66};
 use zeroize::Zeroize;
 
 #[cfg(feature = "rand_core")]
@@ -191,7 +191,7 @@ pub enum EcdsaKeypair {
     /// NIST P-256 ECDSA keypair.
     NistP256 {
         /// Public key.
-        public: sec1::EncodedPoint<U32>,
+        public: Sec1Point<32>,
 
         /// Private key.
         private: EcdsaPrivateKey<32>,
@@ -200,7 +200,7 @@ pub enum EcdsaKeypair {
     /// NIST P-384 ECDSA keypair.
     NistP384 {
         /// Public key.
-        public: sec1::EncodedPoint<U48>,
+        public: Sec1Point<48>,
 
         /// Private key.
         private: EcdsaPrivateKey<48>,
@@ -209,7 +209,7 @@ pub enum EcdsaKeypair {
     /// NIST P-521 ECDSA keypair.
     NistP521 {
         /// Public key.
-        public: sec1::EncodedPoint<U66>,
+        public: Sec1Point<66>,
 
         /// Private key.
         private: EcdsaPrivateKey<66>,

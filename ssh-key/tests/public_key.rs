@@ -3,10 +3,10 @@
 use hex_literal::hex;
 #[cfg(feature = "alloc")]
 use ssh_key::public::{Ed25519PublicKey, SkEd25519};
+#[cfg(all(feature = "ecdsa", feature = "alloc"))]
+use ssh_key::public::{Sec1Point, SkEcdsaSha2NistP256};
 use ssh_key::{Algorithm, PublicKey};
 use std::collections::HashSet;
-#[cfg(all(feature = "ecdsa", feature = "alloc"))]
-use {sec1::consts::U32, ssh_key::public::SkEcdsaSha2NistP256};
 
 #[cfg(feature = "ecdsa")]
 use ssh_key::EcdsaCurve;
@@ -314,7 +314,7 @@ fn new_sk_ecdsa_p256() {
         0x9e, 0xcd, 0x8d, 0x93, 0x1e,
     ];
 
-    let ec_point = sec1::EncodedPoint::<U32>::from_bytes(EXAMPLE_EC_POINT).unwrap();
+    let ec_point = Sec1Point::<32>::from_bytes(&EXAMPLE_EC_POINT).unwrap();
     let sk_key = SkEcdsaSha2NistP256::new(ec_point, "ssh:".to_string());
     let key = PublicKey::from_openssh(OPENSSH_SK_ECDSA_P256_EXAMPLE).unwrap();
 
