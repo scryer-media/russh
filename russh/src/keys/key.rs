@@ -190,6 +190,8 @@ pub const ALL_KEY_TYPES: &[Algorithm] = &[
     #[cfg(feature = "ecdsa")]
     Algorithm::SkEcdsaSha2NistP256,
     Algorithm::SkEd25519,
+    #[cfg(feature = "mldsa44-ed25519")]
+    Algorithm::MlDsa44Ed25519,
 ];
 
 #[cfg(test)]

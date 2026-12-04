@@ -1857,3 +1857,146 @@ mod rekey_under_load {
         assert!(echoed == payload, "echoed data differs from what was sent");
     }
 }
+
+#[cfg(feature = "mldsa44-ed25519")]
+mod mldsa44_ed25519_handshake {
+    use std::borrow::Cow;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use keys::PrivateKeyWithHashAlg;
+    use ssh_key::private::{KeypairData, MlDsa44Ed25519Keypair};
+    use ssh_key::{Algorithm, PrivateKey, PublicKey};
+
+    use super::*;
+    use crate::cert::PublicKeyOrCertificate;
+
+    const BOUND: Duration = Duration::from_secs(30);
+
+    fn key(seed: u8) -> PrivateKey {
+        let keypair = MlDsa44Ed25519Keypair::from_seeds(&[seed; 64]).unwrap();
+        PrivateKey::new(KeypairData::from(keypair), "synthetic@example").unwrap()
+    }
+
+    #[derive(Clone, Default)]
+    struct Client {
+        server_key: Arc<Mutex<Option<PublicKey>>>,
+    }
+
+    impl client::Handler for Client {
+        type Error = crate::Error;
+
+        async fn check_server_key(
+            &mut self,
+            server_public_key: &PublicKeyOrCertificate,
+        ) -> Result<bool, Self::Error> {
+            let PublicKeyOrCertificate::PublicKey { key, .. } = server_public_key else {
+                return Ok(false);
+            };
+            *self.server_key.lock().unwrap() = Some(key.clone());
+            Ok(true)
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct Server {
+        user_key: Arc<Mutex<Option<(PublicKey, Algorithm)>>>,
+    }
+
+    impl server::Handler for Server {
+        type Error = crate::Error;
+
+        async fn auth_publickey(
+            &mut self,
+            _: &str,
+            verified: server::VerifiedPublicKey<'_>,
+        ) -> Result<server::Auth, Self::Error> {
+            *self.user_key.lock().unwrap() =
+                Some((verified.public_key.clone(), verified.algorithm.clone()));
+            Ok(server::Auth::Accept)
+        }
+    }
+
+    async fn serve(host_key: PrivateKey, handler: Server) -> std::net::SocketAddr {
+        let mut config = server::Config::default();
+        config.inactivity_timeout = None;
+        config.keys.push(host_key);
+        let config = Arc::new(config);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            if let Ok(session) = server::run_stream(config, socket, handler).await {
+                let _ = session.await;
+            }
+        });
+        addr
+    }
+
+    /// An ML-DSA-44 + Ed25519 host key is negotiated by default, the client
+    /// verifies the exchange signature with it, and an ML-DSA-44 + Ed25519
+    /// user key authenticates.
+    #[tokio::test]
+    async fn host_and_user_keys() {
+        let _ = env_logger::try_init();
+        let host_key = key(0x41);
+        let user_key = key(0x42);
+        let server = Server::default();
+        let addr = serve(host_key.clone(), server.clone()).await;
+
+        let client = Client::default();
+        let authenticated = tokio::time::timeout(BOUND, async {
+            let mut session = client::connect(
+                Arc::new(client::Config::default()),
+                addr,
+                client.clone(),
+            )
+            .await
+            .unwrap();
+            session
+                .authenticate_publickey(
+                    "synthetic",
+                    PrivateKeyWithHashAlg::new(Arc::new(user_key.clone()), None),
+                )
+                .await
+                .unwrap()
+                .success()
+        })
+        .await
+        .unwrap();
+        assert!(authenticated);
+
+        let seen_host_key = client.server_key.lock().unwrap().clone().unwrap();
+        assert_eq!(seen_host_key.algorithm(), Algorithm::MlDsa44Ed25519);
+        assert_eq!(seen_host_key.key_data(), host_key.public_key().key_data());
+
+        let (seen_user_key, algorithm) = server.user_key.lock().unwrap().clone().unwrap();
+        assert_eq!(algorithm, Algorithm::MlDsa44Ed25519);
+        assert_eq!(seen_user_key.key_data(), user_key.public_key().key_data());
+    }
+
+    /// A client that does not offer the algorithm cannot use a server whose
+    /// only host key is ML-DSA-44 + Ed25519.
+    #[tokio::test]
+    async fn not_offered_is_not_negotiated() {
+        let _ = env_logger::try_init();
+        let addr = serve(key(0x43), Server::default()).await;
+
+        let config = client::Config {
+            preferred: Preferred {
+                key: Cow::Owned(vec![Algorithm::Ed25519]),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let client = Client::default();
+        let result = tokio::time::timeout(
+            BOUND,
+            client::connect(Arc::new(config), addr, client.clone()),
+        )
+        .await
+        .unwrap();
+        assert!(result.is_err());
+        assert!(client.server_key.lock().unwrap().is_none());
+    }
+}

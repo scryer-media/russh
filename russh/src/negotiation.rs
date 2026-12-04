@@ -224,6 +224,8 @@ impl Preferred {
         kex: Cow::Borrowed(SAFE_KEX_ORDER),
         host_key_certificates: Cow::Borrowed(&[]),
         key: Cow::Borrowed(&[
+            #[cfg(feature = "mldsa44-ed25519")]
+            Algorithm::MlDsa44Ed25519,
             Algorithm::Ed25519,
             #[cfg(feature = "ecdsa")]
             Algorithm::Ecdsa {
