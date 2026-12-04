@@ -10,11 +10,16 @@ use zeroize::Zeroize;
 #[cfg(feature = "rand_core")]
 use rand_core::CryptoRng;
 
+#[cfg(all(feature = "rand_core", feature = "p256"))]
+use p256::elliptic_curve::Generate;
+#[cfg(all(feature = "rand_core", not(feature = "p256"), feature = "p384"))]
+use p384::elliptic_curve::Generate;
 #[cfg(all(
     feature = "rand_core",
-    any(feature = "p256", feature = "p384", feature = "p521")
+    not(any(feature = "p256", feature = "p384")),
+    feature = "p521"
 ))]
-use cipher::cipher::common::Generate;
+use p521::elliptic_curve::Generate;
 
 /// Elliptic Curve Digital Signature Algorithm (ECDSA) private key.
 #[derive(Clone)]

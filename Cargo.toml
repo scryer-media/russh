@@ -3,18 +3,14 @@ members = ["russh", "russh-config", "cryptovec", "pageant", "russh-util", "ssh-k
 resolver = "2"
 
 [workspace.dependencies]
-aes = "0.9"
 base16ct = "1"
 byteorder = "1.4"
 bytes = "1.7"
-digest = "0.11.0"
 delegate = "0.13"
 env_logger = "0.11"
 futures = "0.3"
-hmac = "0.13"
 log = "0.4.11"
 rand = { version = "0.10", features = ["thread_rng"] }
-sha1 = { version = "0.11", features = ["oid"] }
 sha2 = { version = "0.11", features = ["oid"] }
 signature = "3"
 ssh-encoding = { version = "0.3", features = ["bytes"] }
@@ -24,7 +20,6 @@ ssh-key = { package = "russh-ssh-key", version = "=0.7.0-rc.12", path = "ssh-key
     "ed25519",
     "encryption",
     "ppk",
-    "sha1",
 ] }
 thiserror = "2.0.18"
 tokio = { version = "1.17.0" }

@@ -410,32 +410,9 @@ impl TryFrom<&Signature> for dsa::Signature {
 }
 
 #[cfg(feature = "ed25519")]
-impl TryFrom<Signature> for ed25519_dalek::Signature {
-    type Error = Error;
-
-    fn try_from(signature: Signature) -> Result<ed25519_dalek::Signature> {
-        ed25519_dalek::Signature::try_from(&signature)
-    }
-}
-
-#[cfg(feature = "ed25519")]
-impl TryFrom<&Signature> for ed25519_dalek::Signature {
-    type Error = Error;
-
-    fn try_from(signature: &Signature) -> Result<ed25519_dalek::Signature> {
-        match signature.algorithm {
-            Algorithm::Ed25519 | Algorithm::SkEd25519 => {
-                Ok(ed25519_dalek::Signature::try_from(signature.as_bytes())?)
-            }
-            _ => Err(Error::AlgorithmUnknown),
-        }
-    }
-}
-
-#[cfg(feature = "ed25519")]
 impl Signer<Signature> for Ed25519Keypair {
     fn try_sign(&self, message: &[u8]) -> signature::Result<Signature> {
-        let signature = ed25519_dalek::SigningKey::try_from(self)?.sign(message);
+        let signature = crate::ed25519::sign(self.private.as_ref(), self.public.as_ref(), message)?;
 
         Ok(Signature {
             algorithm: Algorithm::Ed25519,
@@ -447,8 +424,13 @@ impl Signer<Signature> for Ed25519Keypair {
 #[cfg(feature = "ed25519")]
 impl Verifier<Signature> for Ed25519PublicKey {
     fn verify(&self, message: &[u8], signature: &Signature) -> signature::Result<()> {
-        let signature = ed25519_dalek::Signature::try_from(signature)?;
-        ed25519_dalek::VerifyingKey::try_from(self)?.verify(message, &signature)
+        match signature.algorithm {
+            Algorithm::Ed25519 | Algorithm::SkEd25519 => {
+                crate::ed25519::verify(self.as_ref(), message, signature.as_bytes())
+                    .map_err(|_| signature::Error::new())
+            }
+            _ => Err(Error::AlgorithmUnknown.into()),
+        }
     }
 }
 
@@ -456,11 +438,12 @@ impl Verifier<Signature> for Ed25519PublicKey {
 impl Verifier<Signature> for public::SkEd25519 {
     fn verify(&self, message: &[u8], signature: &Signature) -> signature::Result<()> {
         let (signature, flags_and_counter) = split_sk_signature(signature)?;
-        let signature = ed25519_dalek::Signature::try_from(signature)?;
-        ed25519_dalek::VerifyingKey::try_from(self.public_key())?.verify(
+        crate::ed25519::verify(
+            self.public_key().as_ref(),
             &make_sk_signed_data(self.application(), flags_and_counter, message),
-            &signature,
+            signature,
         )
+        .map_err(|_| signature::Error::new())
     }
 }
 

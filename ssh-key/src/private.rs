@@ -129,8 +129,8 @@ pub use self::ecdsa::{EcdsaKeypair, EcdsaPrivateKey};
 #[cfg(all(feature = "alloc", feature = "ecdsa"))]
 pub use self::sk::SkEcdsaSha2NistP256;
 
+use crate::cipher::Tag;
 use crate::{Algorithm, Cipher, Error, Fingerprint, HashAlg, Kdf, PublicKey, Result, public};
-use cipher::Tag;
 use core::str;
 use ctutils::{Choice, CtEq};
 use encoding::{

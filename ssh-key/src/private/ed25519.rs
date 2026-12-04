@@ -100,34 +100,6 @@ impl Drop for Ed25519PrivateKey {
 }
 
 #[cfg(feature = "ed25519")]
-impl From<Ed25519PrivateKey> for ed25519_dalek::SigningKey {
-    fn from(key: Ed25519PrivateKey) -> ed25519_dalek::SigningKey {
-        ed25519_dalek::SigningKey::from(&key)
-    }
-}
-
-#[cfg(feature = "ed25519")]
-impl From<&Ed25519PrivateKey> for ed25519_dalek::SigningKey {
-    fn from(key: &Ed25519PrivateKey) -> ed25519_dalek::SigningKey {
-        ed25519_dalek::SigningKey::from_bytes(key.as_ref())
-    }
-}
-
-#[cfg(feature = "ed25519")]
-impl From<ed25519_dalek::SigningKey> for Ed25519PrivateKey {
-    fn from(key: ed25519_dalek::SigningKey) -> Ed25519PrivateKey {
-        Ed25519PrivateKey::from(&key)
-    }
-}
-
-#[cfg(feature = "ed25519")]
-impl From<&ed25519_dalek::SigningKey> for Ed25519PrivateKey {
-    fn from(key: &ed25519_dalek::SigningKey) -> Ed25519PrivateKey {
-        Ed25519PrivateKey(key.to_bytes())
-    }
-}
-
-#[cfg(feature = "ed25519")]
 impl From<Ed25519PrivateKey> for Ed25519PublicKey {
     fn from(private: Ed25519PrivateKey) -> Ed25519PublicKey {
         Ed25519PublicKey::from(&private)
@@ -137,9 +109,7 @@ impl From<Ed25519PrivateKey> for Ed25519PublicKey {
 #[cfg(feature = "ed25519")]
 impl From<&Ed25519PrivateKey> for Ed25519PublicKey {
     fn from(private: &Ed25519PrivateKey) -> Ed25519PublicKey {
-        ed25519_dalek::SigningKey::from(private)
-            .verifying_key()
-            .into()
+        Ed25519PublicKey(crate::ed25519::public_key(private.as_ref()))
     }
 }
 
@@ -280,50 +250,7 @@ impl fmt::Debug for Ed25519Keypair {
 #[cfg(feature = "ed25519")]
 impl From<Ed25519PrivateKey> for Ed25519Keypair {
     fn from(private: Ed25519PrivateKey) -> Ed25519Keypair {
-        let secret = ed25519_dalek::SigningKey::from(&private);
-        let public = secret.verifying_key().into();
+        let public = Ed25519PublicKey::from(&private);
         Ed25519Keypair { private, public }
-    }
-}
-
-#[cfg(feature = "ed25519")]
-impl TryFrom<Ed25519Keypair> for ed25519_dalek::SigningKey {
-    type Error = Error;
-
-    fn try_from(key: Ed25519Keypair) -> Result<ed25519_dalek::SigningKey> {
-        ed25519_dalek::SigningKey::try_from(&key)
-    }
-}
-
-#[cfg(feature = "ed25519")]
-impl TryFrom<&Ed25519Keypair> for ed25519_dalek::SigningKey {
-    type Error = Error;
-
-    fn try_from(key: &Ed25519Keypair) -> Result<ed25519_dalek::SigningKey> {
-        let signing_key = ed25519_dalek::SigningKey::from(&key.private);
-        let verifying_key = ed25519_dalek::VerifyingKey::try_from(&key.public)?;
-
-        if signing_key.verifying_key() == verifying_key {
-            Ok(signing_key)
-        } else {
-            Err(Error::PublicKey)
-        }
-    }
-}
-
-#[cfg(feature = "ed25519")]
-impl From<ed25519_dalek::SigningKey> for Ed25519Keypair {
-    fn from(key: ed25519_dalek::SigningKey) -> Ed25519Keypair {
-        Ed25519Keypair::from(&key)
-    }
-}
-
-#[cfg(feature = "ed25519")]
-impl From<&ed25519_dalek::SigningKey> for Ed25519Keypair {
-    fn from(key: &ed25519_dalek::SigningKey) -> Ed25519Keypair {
-        Ed25519Keypair {
-            private: key.into(),
-            public: key.verifying_key().into(),
-        }
     }
 }

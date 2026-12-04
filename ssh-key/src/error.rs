@@ -152,8 +152,8 @@ impl core::error::Error for Error {
     }
 }
 
-impl From<cipher::Error> for Error {
-    fn from(_: cipher::Error) -> Error {
+impl From<crate::cipher::Error> for Error {
+    fn from(_: crate::cipher::Error) -> Error {
         Error::Crypto
     }
 }

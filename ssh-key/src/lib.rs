@@ -119,6 +119,7 @@ extern crate alloc;
 extern crate std;
 
 pub mod authorized_keys;
+pub mod cipher;
 pub mod private;
 pub mod public;
 
@@ -136,6 +137,8 @@ mod kdf;
 mod comment;
 #[cfg(feature = "std")]
 mod dot_ssh;
+#[cfg(feature = "ed25519")]
+mod ed25519;
 #[cfg(feature = "ppk")]
 mod ppk;
 #[cfg(feature = "alloc")]
@@ -143,6 +146,7 @@ mod signature;
 #[cfg(feature = "alloc")]
 mod sshsig;
 
+pub use crate::cipher::Cipher;
 pub use crate::{
     algorithm::{Algorithm, AssociatedHashAlg, EcdsaCurve, HashAlg, KdfAlg},
     authorized_keys::AuthorizedKeys,
@@ -152,14 +156,13 @@ pub use crate::{
     private::PrivateKey,
     public::PublicKey,
 };
-pub use cipher::{self, Cipher};
 pub use encoding::{self, pem::LineEnding};
 pub use sha2;
 
 #[cfg(feature = "std")]
 pub use crate::dot_ssh::DotSsh;
 #[cfg(feature = "getrandom")]
-pub use cipher::cipher::common::getrandom;
+pub use getrandom;
 #[cfg(feature = "rand_core")]
 pub use rand_core;
 #[cfg(feature = "ecdsa")]

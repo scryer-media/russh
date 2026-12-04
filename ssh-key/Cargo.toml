@@ -19,7 +19,9 @@ rust-version = "1.89"
 name = "ssh_key"
 
 [dependencies]
-cipher = { package = "ssh-cipher", version = "0.3", features = ["encoding", "zeroize"] }
+aws-lc-rs = { version = "1.19", default-features = false, features = ["alloc", "aws-lc-sys"] }
+# For ChaCha20 and Poly1305, which aws-lc-rs does not expose on their own.
+aws-lc-sys = { version = "0.47", default-features = false }
 ctutils = { version = "0.4.8", default-features = false }
 encoding = { package = "ssh-encoding", version = "0.3", features = ["base64", "digest", "pem", "ctutils", "zeroize"] }
 sha2 = { version = "0.11", default-features = false }
@@ -30,9 +32,7 @@ zeroize = { version = "1.9", default-features = false }
 argon2 = { version = "0.6", optional = true, default-features = false, features = ["alloc"] }
 bcrypt-pbkdf = { version = "0.11", optional = true, default-features = false, features = ["alloc"] }
 dsa = { version = "0.7", optional = true, default-features = false, features = ["hazmat"] }
-ed25519-dalek = { version = "3", optional = true, default-features = false }
-hex = { version = "0.4", optional = true, default-features = false, features = ["alloc"] }
-hmac = { version = "0.13", optional = true }
+getrandom = { version = "0.4", optional = true, default-features = false, features = ["sys_rng"] }
 p256 = { version = "0.14", optional = true, default-features = false, features = ["ecdsa"] }
 p384 = { version = "0.14", optional = true, default-features = false, features = ["ecdsa"] }
 p521 = { version = "0.14", optional = true, default-features = false, features = ["ecdsa"] }
@@ -55,23 +55,17 @@ std = ["alloc"]
 crypto = ["ed25519", "p256", "p384", "p521", "rsa"] # NOTE: `dsa` is obsolete/weak
 dsa = ["dep:dsa", "dep:sha1", "alloc", "encoding/bigint", "signature/rand_core"]
 ecdsa = ["dep:sec1"]
-ed25519 = ["dep:ed25519-dalek", "rand_core"]
-encryption = [
-    "dep:bcrypt-pbkdf",
-    "alloc",
-    "cipher/aes",
-    "cipher/chacha20poly1305",
-    "rand_core"
-]
-getrandom = ["cipher/getrandom", "rand_core"]
+ed25519 = ["rand_core"]
+encryption = ["dep:bcrypt-pbkdf", "alloc", "rand_core"]
+getrandom = ["dep:getrandom", "rand_core"]
 p256 = ["dep:p256", "ecdsa"]
 p384 = ["dep:p384", "ecdsa"]
 p521 = ["dep:p521", "ecdsa"]
-ppk = ["dep:hex", "alloc", "cipher/aes", "dep:hmac", "dep:argon2", "dep:sha1"]
-rand_core = ["dep:rand_core", "cipher/rand_core"]
+ppk = ["alloc", "dep:argon2"]
+rand_core = ["dep:rand_core"]
 rsa = ["dep:rsa", "alloc", "encoding/bigint", "rand_core"]
 sha1 = ["dep:sha1"]
-tdes = ["cipher/tdes", "encryption"]
+tdes = ["aws-lc-rs/legacy-des", "encryption"]
 
 [package.metadata.docs.rs]
 all-features = true

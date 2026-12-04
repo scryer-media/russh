@@ -39,7 +39,6 @@ elliptic-curve = { version = "0.14", features = ["ecdh"], optional = true }
 enum_dispatch = "0.3.13"
 flate2 = { version = "1.0.15", optional = true }
 futures.workspace = true
-ghash = "0.6.0" # only pinned due to a cargo-minimal-versions failure in 0.6.0-rc.3
 hex-literal = "1"
 log.workspace = true
 md5 = { version = "0.8", optional = true }
@@ -49,7 +48,6 @@ p384 = { version = "0.14", features = ["ecdh"], optional = true }
 p521 = { version = "0.14", features = ["ecdh"], optional = true }
 pkcs1 = { version = "0.8", optional = true }
 pkcs8 = { version = "0.11", features = ["std"], optional = true }
-polyval = "0.7.1" # only pinned due to a cargo-minimal-versions failure in 0.7.0
 rand_core = { version = "0.10.0" }
 rsa = { version = "0.10", optional = true }
 russh-cryptovec = { version = "0.62.0", path = "../cryptovec", features = [
@@ -62,8 +60,6 @@ ssh-encoding.workspace = true
 ssh-key.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "sync", "time"] }
-typenum = "1.17"
-universal-hash = "0.6.1" # only pinned due to a cargo-minimal-versions failure in 0.6.0
 zeroize = "1.7"
 
 [dev-dependencies]
@@ -107,7 +103,7 @@ aws-lc-rs = ["dep:aws-lc-rs"]
 des = ["aws-lc-rs/legacy-des", "aes-cbc"]
 # Danger: DSA algorithm is insecure.
 dsa = ["ssh-key/dsa"]
-rsa = ["dep:rsa", "dep:pkcs1", "dep:pkcs8", "dep:crypto-bigint", "dep:md5", "ssh-key/rsa"]
+rsa = ["dep:rsa", "dep:pkcs1", "dep:pkcs8", "dep:crypto-bigint", "dep:md5", "ssh-key/rsa", "ssh-key/sha1"]
 serde = ["ssh-key/serde"]
 
 # Algorithm groups. All are on by default; turning one off drops its algorithms

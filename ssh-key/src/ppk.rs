@@ -5,19 +5,15 @@ use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use argon2::Argon2;
+use aws_lc_rs::digest::{self, SHA1_FOR_LEGACY_USE_ONLY};
+use aws_lc_rs::hmac::{self, HMAC_SHA1_FOR_LEGACY_USE_ONLY, HMAC_SHA256};
 use core::fmt::{Debug, Display};
 use core::num::ParseIntError;
 use core::str::FromStr;
-use hex::FromHex;
-use hmac::digest::KeyInit;
-use hmac::{Hmac, Mac};
-use sha1::{Digest, Sha1};
-use sha2::Sha256;
 
 use crate::private::KeypairData;
 use crate::public::KeyData;
 use crate::{Algorithm, Error, PublicKey};
-use ctutils::CtEq;
 use encoding::base64::{self, Base64, Encoding};
 use encoding::{Decode, Encode, LabelError, Reader};
 
@@ -59,12 +55,11 @@ impl Kdf {
             .map_err(PpkParseError::Argon2)?,
         );
 
-        let salt = Vec::from_hex(
+        let salt = from_hex(
             ppk.values
                 .get(&PpkKey::Argon2Salt)
                 .ok_or(PpkParseError::MissingValue(PpkKey::Argon2Salt))?,
-        )
-        .map_err(|e| PpkParseError::HexFormat(e.to_string()))?;
+        )?;
 
         Ok(Self::Argon2 { kdf: argon, salt })
     }
@@ -88,6 +83,37 @@ type HmacKey = Vec<u8>;
 
 const PPK_V2_MAC_PREFIX: &str = "putty-private-key-file-mac-key";
 
+/// SHA-1 over the concatenation of `parts`.
+fn sha1(parts: &[&[u8]]) -> Vec<u8> {
+    let mut hash = digest::Context::new(&SHA1_FOR_LEGACY_USE_ONLY);
+    for part in parts {
+        hash.update(part);
+    }
+    hash.finish().as_ref().to_vec()
+}
+
+/// Decode a hex string of either case.
+fn from_hex(hex: &str) -> Result<Vec<u8>, PpkParseError> {
+    fn nibble(c: u8) -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        }
+    }
+    let hex = hex.as_bytes();
+    if hex.len() % 2 != 0 {
+        return Err(PpkParseError::HexFormat("odd number of digits".into()));
+    }
+    hex.chunks_exact(2)
+        .map(|pair| match (nibble(pair[0]), nibble(pair[1])) {
+            (Some(high), Some(low)) => Ok(high << 4 | low),
+            _ => Err(PpkParseError::HexFormat("invalid hex digit".into())),
+        })
+        .collect()
+}
+
 impl Cipher {
     fn derive_aes_params(
         kdf: &Kdf,
@@ -110,30 +136,14 @@ impl Cipher {
                 ))
             }
             Kdf::PpkV2 => {
-                let mut hashes = {
-                    let mut hash = Sha1::default();
-                    hash.update([0, 0, 0, 0]);
-                    hash.update(password.as_bytes());
-                    hash.finalize().to_vec()
-                };
-                hashes.extend_from_slice(&{
-                    let mut hash = Sha1::default();
-                    hash.update([0, 0, 0, 1]);
-                    hash.update(password.as_bytes());
-                    hash.finalize()
-                });
+                let mut hashes = sha1(&[&[0, 0, 0, 0], password.as_bytes()]);
+                hashes.extend_from_slice(&sha1(&[&[0, 0, 0, 1], password.as_bytes()]));
 
                 #[allow(clippy::unwrap_used)] // known size
                 let aes_key = hashes[..32].try_into().unwrap();
                 let iv = [0; 16];
 
-                let mac_key = {
-                    let mut hash = Sha1::default();
-                    hash.update(PPK_V2_MAC_PREFIX.as_bytes());
-                    hash.update(password.as_bytes());
-                    hash.finalize()
-                }
-                .to_vec();
+                let mac_key = sha1(&[PPK_V2_MAC_PREFIX.as_bytes(), password.as_bytes()]);
 
                 Ok((aes_key, iv, mac_key))
             }
@@ -147,7 +157,7 @@ impl Cipher {
     pub(crate) fn decrypt(&self, buf: &mut [u8], kdf: &Kdf, password: &str) -> Result<(), Error> {
         let (key, iv, _) = Cipher::derive_aes_params(kdf, password)?;
         match self {
-            Cipher::Aes256Cbc => cipher::Cipher::Aes256Cbc
+            Cipher::Aes256Cbc => crate::Cipher::Aes256Cbc
                 .decrypt(&key, &iv, buf, None)
                 .map_err(Into::into),
         }
@@ -373,12 +383,11 @@ impl PpkContainer {
             Some(v) => return Err(PpkParseError::UnsupportedEncryption(v.into()).into()),
         };
 
-        let mac = Vec::from_hex(
+        let mac = from_hex(
             ppk.values
                 .get(&PpkKey::Mac)
                 .ok_or(PpkParseError::MissingValue(PpkKey::Mac))?,
-        )
-        .map_err(|e| PpkParseError::HexFormat(e.to_string()))?;
+        )?;
 
         let comment = ppk.values.remove(&PpkKey::Comment);
         let public_key = ppk.public_key.ok_or(PpkParseError::MissingPublicKey)?;
@@ -409,37 +418,25 @@ impl PpkContainer {
 
         let hmac_key = match &encryption {
             None => match ppk.version {
-                2 => {
-                    let mut hash = Sha1::new();
-                    hash.update(PPK_V2_MAC_PREFIX.as_bytes());
-                    hash.finalize().to_vec()
-                }
+                2 => sha1(&[PPK_V2_MAC_PREFIX.as_bytes()]),
                 3 => HmacKey::default(),
                 _ => unreachable!(),
             },
             Some(enc) => enc.cipher.derive_mac_key(&enc.kdf, &enc.passphrase)?,
         };
 
-        let expected_mac = {
-            #[allow(clippy::unwrap_used)] // const key length
-            match ppk.version {
-                3 => {
-                    let mut hmac = Hmac::<Sha256>::new_from_slice(&hmac_key).unwrap();
-                    hmac.update(&mac_buffer);
-                    hmac.finalize().into_bytes().to_vec()
-                }
-                2 => {
-                    let mut hmac = Hmac::<Sha1>::new_from_slice(&hmac_key).unwrap();
-                    hmac.update(&mac_buffer);
-                    hmac.finalize().into_bytes().to_vec()
-                }
-                _ => unreachable!(),
-            }
+        let hmac_algorithm = match ppk.version {
+            3 => HMAC_SHA256,
+            2 => HMAC_SHA1_FOR_LEGACY_USE_ONLY,
+            _ => unreachable!(),
         };
-
-        if expected_mac.ct_ne(&mac).into() {
-            return Err(Error::Ppk(PpkParseError::IncorrectMac));
-        }
+        // Compares in constant time.
+        hmac::verify(
+            &hmac::Key::new(hmac_algorithm, &hmac_key),
+            &mac_buffer,
+            &mac,
+        )
+        .map_err(|_| Error::Ppk(PpkParseError::IncorrectMac))?;
 
         let mut public_key = PublicKey::from_bytes(&public_key)?;
         let mut private_key_cursor = &private_key[..];
