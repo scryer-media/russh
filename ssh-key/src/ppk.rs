@@ -103,7 +103,7 @@ fn from_hex(hex: &str) -> Result<Vec<u8>, PpkParseError> {
         }
     }
     let hex = hex.as_bytes();
-    if hex.len() % 2 != 0 {
+    if !hex.len().is_multiple_of(2) {
         return Err(PpkParseError::HexFormat("odd number of digits".into()));
     }
     hex.chunks_exact(2)

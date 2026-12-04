@@ -195,7 +195,6 @@ impl Cipher {
     /// # Errors
     /// Returns an [`Error`] for wrong key, IV or input sizes, a missing or
     /// unexpected tag, or a ciphertext that does not verify.
-
     pub fn decrypt(self, key: &[u8], iv: &[u8], buffer: &mut [u8], tag: Option<Tag>) -> Result<()> {
         match self {
             Self::Aes128Gcm | Self::Aes256Gcm => {
@@ -233,7 +232,6 @@ impl Cipher {
     ///
     /// # Errors
     /// Returns an [`Error`] for wrong key, IV or input sizes.
-
     pub fn encrypt(self, key: &[u8], iv: &[u8], buffer: &mut [u8]) -> Result<Option<Tag>> {
         match self {
             Self::Aes128Gcm | Self::Aes256Gcm => {
@@ -297,9 +295,8 @@ enum BlockMode {
 }
 
 /// Private key sections are padded to whole blocks, in every mode.
-
 fn check_blocks(algorithm: &Algorithm, buffer: &[u8]) -> Result<()> {
-    if buffer.len() % algorithm.block_len() == 0 {
+    if buffer.len().is_multiple_of(algorithm.block_len()) {
         Ok(())
     } else {
         Err(Error::Length)
@@ -342,7 +339,6 @@ fn decryption_context(algorithm: &Algorithm, iv: &[u8]) -> Result<DecryptionCont
 /// applies it to private keys: ChaCha20 with a 64-bit nonce, the Poly1305
 /// key taken from keystream block 0 and the data encrypted from block 1,
 /// with the tag over the ciphertext. The primitives are AWS-LC's.
-
 mod chacha20_poly1305 {
     use super::{Error, Result, Tag};
     use zeroize::Zeroizing;

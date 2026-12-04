@@ -54,10 +54,10 @@ impl Decode for OptionsMap {
                 // Options must be lexically ordered by "name" if they appear in
                 // the sequence. Each named option may only appear once in a
                 // certificate.
-                if let Some((prev_name, _)) = entries.last() {
-                    if prev_name.cmp(&name) != Ordering::Less {
-                        return Err(Error::FormatEncoding);
-                    }
+                if let Some((prev_name, _)) = entries.last()
+                    && prev_name.cmp(&name) != Ordering::Less
+                {
+                    return Err(Error::FormatEncoding);
                 }
 
                 entries.push((name, data));
