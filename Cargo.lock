@@ -2612,13 +2612,13 @@ dependencies = [
  "rsa",
  "russh-cryptovec",
  "russh-sftp",
+ "russh-ssh-key",
  "russh-util",
  "sec1",
  "sha2 0.11.1",
  "shell-escape",
  "signature",
  "ssh-encoding",
- "ssh-key",
  "tempfile",
  "termion",
  "thiserror 2.0.21",
@@ -2671,6 +2671,35 @@ dependencies = [
  "tokio",
  "tokio-util",
  "wasm-bindgen-futures",
+]
+
+[[package]]
+name = "russh-ssh-key"
+version = "0.7.0-rc.12"
+dependencies = [
+ "argon2",
+ "bcrypt-pbkdf",
+ "chacha20",
+ "ctutils",
+ "dsa",
+ "ed25519-dalek",
+ "getrandom 0.4.3",
+ "hex",
+ "hex-literal",
+ "hmac",
+ "p256",
+ "p384",
+ "p521",
+ "rand_core 0.10.1",
+ "rsa",
+ "sec1",
+ "serde",
+ "sha1",
+ "sha2 0.11.1",
+ "signature",
+ "ssh-cipher",
+ "ssh-encoding",
+ "zeroize",
 ]
 
 [[package]]
@@ -3003,34 +3032,6 @@ dependencies = [
  "ctutils",
  "digest 0.11.3",
  "pem-rfc7468",
- "zeroize",
-]
-
-[[package]]
-name = "ssh-key"
-version = "0.7.0-rc.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0701b552e6bd8f13a6e07bde25307c32d7daad80a79b65832d110c0416e7b638"
-dependencies = [
- "argon2",
- "bcrypt-pbkdf",
- "ctutils",
- "dsa",
- "ed25519-dalek",
- "hex",
- "hmac",
- "p256",
- "p384",
- "p521",
- "rand_core 0.10.1",
- "rsa",
- "sec1",
- "serde",
- "sha1",
- "sha2 0.11.1",
- "signature",
- "ssh-cipher",
- "ssh-encoding",
  "zeroize",
 ]
 

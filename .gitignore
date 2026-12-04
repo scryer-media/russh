@@ -5,3 +5,5 @@ target
 .cargo-ok
 ca-test*
 /.vscode
+/ssh-key/tests/scratch/*
+!/ssh-key/tests/scratch/.gitkeep

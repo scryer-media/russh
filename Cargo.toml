@@ -1,5 +1,5 @@
 [workspace]
-members = ["russh", "russh-config", "cryptovec", "pageant", "russh-util"]
+members = ["russh", "russh-config", "cryptovec", "pageant", "russh-util", "ssh-key"]
 resolver = "2"
 
 [workspace.dependencies]
@@ -20,7 +20,7 @@ signature = "3"
 ssh-encoding = { version = "0.3", features = ["bytes"] }
 # The NIST-P curve features are turned on by russh's `ecdsa` feature instead of
 # here, so that turning that feature off also drops them from the build.
-ssh-key = { version = "=0.7.0-rc.12", features = [
+ssh-key = { package = "russh-ssh-key", version = "=0.7.0-rc.12", path = "ssh-key", features = [
     "ed25519",
     "encryption",
     "ppk",
