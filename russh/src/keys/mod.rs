@@ -69,6 +69,9 @@ use crate::helpers::EncodedExt;
 pub mod key;
 pub use key::PrivateKeyWithHashAlg;
 
+#[cfg(feature = "mldsa44-ed25519")]
+pub mod mldsa44_ed25519;
+
 mod format;
 pub use format::*;
 // Reexports
