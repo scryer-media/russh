@@ -24,10 +24,9 @@ use aws_lc_rs::{
     },
     error::Unspecified,
 };
-use rand_core::Rng;
 
 use super::super::Error;
-use crate::keys::key::safe_rng;
+use crate::keys::key::fill_random;
 use crate::mac::MacAlgorithm;
 
 pub struct GcmCipher(pub(crate) &'static Algorithm);
@@ -47,12 +46,11 @@ impl super::Cipher for GcmCipher {
         n: &[u8],
         _: &[u8],
         _: &dyn MacAlgorithm,
-    ) -> Box<dyn super::OpeningKey + Send> {
-        #[allow(clippy::unwrap_used)]
-        Box::new(OpeningKey(AeadOpeningKey::new(
-            UnboundKey::new(self.0, k).unwrap(),
-            Nonce(n.try_into().unwrap()),
-        )))
+    ) -> Result<Box<dyn super::OpeningKey + Send>, Error> {
+        Ok(Box::new(OpeningKey(AeadOpeningKey::new(
+            UnboundKey::new(self.0, k).map_err(|_| Error::Kex)?,
+            Nonce(n.try_into().map_err(|_| Error::Kex)?),
+        ))))
     }
 
     fn make_sealing_key(
@@ -61,12 +59,11 @@ impl super::Cipher for GcmCipher {
         n: &[u8],
         _: &[u8],
         _: &dyn MacAlgorithm,
-    ) -> Box<dyn super::SealingKey + Send> {
-        #[allow(clippy::unwrap_used)]
-        Box::new(SealingKey(AeadSealingKey::new(
-            UnboundKey::new(self.0, k).unwrap(),
-            Nonce(n.try_into().unwrap()),
-        )))
+    ) -> Result<Box<dyn super::SealingKey + Send>, Error> {
+        Ok(Box::new(SealingKey(AeadSealingKey::new(
+            UnboundKey::new(self.0, k).map_err(|_| Error::Kex)?,
+            Nonce(n.try_into().map_err(|_| Error::Kex)?),
+        ))))
     }
 }
 
@@ -97,10 +94,10 @@ impl<N: NonceSequence> super::OpeningKey for OpeningKey<N> {
         &self,
         _sequence_number: u32,
         encrypted_packet_length: &[u8],
-    ) -> [u8; 4] {
-        // Fine because of self.packet_length_to_read_for_block_length()
-        #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
-        encrypted_packet_length.try_into().unwrap()
+    ) -> Result<[u8; 4], Error> {
+        encrypted_packet_length
+            .try_into()
+            .map_err(|_| Error::Inconsistent)
     }
 
     fn tag_len(&self) -> usize {
@@ -148,7 +145,7 @@ impl<N: NonceSequence> super::SealingKey for SealingKey<N> {
     }
 
     fn fill_padding(&self, padding_out: &mut [u8]) {
-        safe_rng().fill_bytes(padding_out);
+        fill_random(padding_out);
     }
 
     fn tag_len(&self) -> usize {
@@ -160,13 +157,12 @@ impl<N: NonceSequence> super::SealingKey for SealingKey<N> {
         _sequence_number: u32,
         plaintext_in_ciphertext_out: &mut [u8],
         tag: &mut [u8],
-    ) {
+    ) -> Result<(), Error> {
         // Packet length is received unencrypted
         let mut packet_length = [0; super::PACKET_LENGTH_LEN];
         #[allow(clippy::indexing_slicing)] // length checked
         packet_length.clone_from_slice(&plaintext_in_ciphertext_out[..super::PACKET_LENGTH_LEN]);
 
-        #[allow(clippy::unwrap_used)]
         let tag_out = self
             .0
             .seal_in_place_separate_tag(
@@ -174,8 +170,9 @@ impl<N: NonceSequence> super::SealingKey for SealingKey<N> {
                 #[allow(clippy::indexing_slicing)]
                 &mut plaintext_in_ciphertext_out[super::PACKET_LENGTH_LEN..],
             )
-            .unwrap();
+            .map_err(|_| Error::Inconsistent)?;
 
         tag.clone_from_slice(tag_out.as_ref());
+        Ok(())
     }
 }

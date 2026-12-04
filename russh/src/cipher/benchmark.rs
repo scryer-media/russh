@@ -22,8 +22,12 @@ pub fn bench(c: &mut Criterion) {
         let mut nonce = vec![0; cipher.nonce_len()];
         rand_generator.try_fill_bytes(&mut nonce).unwrap();
 
-        let mut sk = cipher.make_sealing_key(&key, &nonce, &[], &crate::mac::_NONE);
-        let mut ok = cipher.make_opening_key(&key, &nonce, &[], &crate::mac::_NONE);
+        let mut sk = cipher
+            .make_sealing_key(&key, &nonce, &[], &crate::mac::_NONE)
+            .unwrap();
+        let mut ok = cipher
+            .make_opening_key(&key, &nonce, &[], &crate::mac::_NONE)
+            .unwrap();
 
         let mut group = c.benchmark_group(format!("Cipher: {}", cipher_name.0));
         for size in [100usize, 1000, 10000] {
@@ -42,7 +46,7 @@ pub fn bench(c: &mut Criterion) {
                         for _ in 0..iterations {
                             let len = in_out.len();
                             let (data, tag) = in_out.split_at_mut(len - sk.tag_len());
-                            sk.seal(0, data, tag);
+                            sk.seal(0, data, tag).unwrap();
                             ok.open(0, &mut in_out).unwrap();
                         }
                     },

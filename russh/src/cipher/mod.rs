@@ -18,23 +18,18 @@ use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::convert::TryFrom;
 use std::fmt::Debug;
-use std::marker::PhantomData;
 use std::num::Wrapping;
 use std::sync::LazyLock;
 
-use aes::{Aes128, Aes192, Aes256};
 #[cfg(feature = "aes-gcm")]
 use aws_lc_rs::aead::{AES_128_GCM as ALGORITHM_AES_128_GCM, AES_256_GCM as ALGORITHM_AES_256_GCM};
+use aws_lc_rs::cipher::{AES_128, AES_192, AES_256};
 use byteorder::{BigEndian, ByteOrder};
-use block::CtrWrapper;
-use ctr::Ctr128BE;
 use delegate::delegate;
 use log::trace;
 use ssh_encoding::Encode;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
-#[cfg(feature = "aes-cbc")]
-use self::cbc::CbcWrapper;
 use crate::Error;
 use crate::mac::MacAlgorithm;
 use crate::sshbuffer::SSHBuffer;
@@ -47,7 +42,7 @@ pub(crate) mod clear;
 #[cfg(feature = "aes-gcm")]
 pub(crate) mod gcm;
 
-use block::SshBlockCipher;
+use block::{Mode, SshBlockCipher};
 use chacha20poly1305::SshChacha20Poly1305Cipher;
 use clear::Clear;
 #[cfg(feature = "aes-gcm")]
@@ -67,14 +62,14 @@ pub(crate) trait Cipher {
         nonce: &[u8],
         mac_key: &[u8],
         mac: &dyn MacAlgorithm,
-    ) -> Box<dyn OpeningKey + Send>;
+    ) -> Result<Box<dyn OpeningKey + Send>, Error>;
     fn make_sealing_key(
         &self,
         key: &[u8],
         nonce: &[u8],
         mac_key: &[u8],
         mac: &dyn MacAlgorithm,
-    ) -> Box<dyn SealingKey + Send>;
+    ) -> Result<Box<dyn SealingKey + Send>, Error>;
 }
 
 /// `clear`
@@ -110,20 +105,22 @@ pub const NONE: Name = Name("none");
 
 pub(crate) static _CLEAR: Clear = Clear {};
 #[cfg(feature = "des")]
-static _3DES_CBC: SshBlockCipher<CbcWrapper<des::TdesEde3>> = SshBlockCipher(PhantomData);
-static _AES_128_CTR: SshBlockCipher<CtrWrapper<Ctr128BE<Aes128>>> = SshBlockCipher(PhantomData);
-static _AES_192_CTR: SshBlockCipher<CtrWrapper<Ctr128BE<Aes192>>> = SshBlockCipher(PhantomData);
-static _AES_256_CTR: SshBlockCipher<CtrWrapper<Ctr128BE<Aes256>>> = SshBlockCipher(PhantomData);
+#[allow(deprecated)] // 3DES is offered only behind the `des` feature
+static _3DES_CBC: SshBlockCipher =
+    SshBlockCipher::new(&aws_lc_rs::cipher::DES_EDE3_FOR_LEGACY_USE_ONLY, 24, Mode::Cbc);
+static _AES_128_CTR: SshBlockCipher = SshBlockCipher::new(&AES_128, 16, Mode::Ctr);
+static _AES_192_CTR: SshBlockCipher = SshBlockCipher::new(&AES_192, 24, Mode::Ctr);
+static _AES_256_CTR: SshBlockCipher = SshBlockCipher::new(&AES_256, 32, Mode::Ctr);
 #[cfg(feature = "aes-gcm")]
 static _AES_128_GCM: GcmCipher = GcmCipher(&ALGORITHM_AES_128_GCM);
 #[cfg(feature = "aes-gcm")]
 static _AES_256_GCM: GcmCipher = GcmCipher(&ALGORITHM_AES_256_GCM);
 #[cfg(feature = "aes-cbc")]
-static _AES_128_CBC: SshBlockCipher<CbcWrapper<Aes128>> = SshBlockCipher(PhantomData);
+static _AES_128_CBC: SshBlockCipher = SshBlockCipher::new(&AES_128, 16, Mode::Cbc);
 #[cfg(feature = "aes-cbc")]
-static _AES_192_CBC: SshBlockCipher<CbcWrapper<Aes192>> = SshBlockCipher(PhantomData);
+static _AES_192_CBC: SshBlockCipher = SshBlockCipher::new(&AES_192, 24, Mode::Cbc);
 #[cfg(feature = "aes-cbc")]
-static _AES_256_CBC: SshBlockCipher<CbcWrapper<Aes256>> = SshBlockCipher(PhantomData);
+static _AES_256_CBC: SshBlockCipher = SshBlockCipher::new(&AES_256, 32, Mode::Cbc);
 static _CHACHA20_POLY1305: SshChacha20Poly1305Cipher = SshChacha20Poly1305Cipher {};
 
 pub static ALL_CIPHERS: &[&Name] = &[
@@ -216,7 +213,11 @@ pub(crate) trait OpeningKey {
         4
     }
 
-    fn decrypt_packet_length(&self, seqn: u32, encrypted_packet_length: &[u8]) -> [u8; 4];
+    fn decrypt_packet_length(
+        &self,
+        seqn: u32,
+        encrypted_packet_length: &[u8],
+    ) -> Result<[u8; 4], Error>;
 
     fn tag_len(&self) -> usize;
 
@@ -230,10 +231,20 @@ pub(crate) trait SealingKey {
 
     fn tag_len(&self) -> usize;
 
-    fn seal(&mut self, seqn: u32, plaintext_in_ciphertext_out: &mut [u8], tag_out: &mut [u8]);
+    fn seal(
+        &mut self,
+        seqn: u32,
+        plaintext_in_ciphertext_out: &mut [u8],
+        tag_out: &mut [u8],
+    ) -> Result<(), Error>;
 
     #[allow(clippy::indexing_slicing)] // PacketWriter reserves and sizes the packet buffer first
-    fn finish_packet(&mut self, offset: usize, payload_len: usize, buffer: &mut SSHBuffer) {
+    fn finish_packet(
+        &mut self,
+        offset: usize,
+        payload_len: usize,
+        buffer: &mut SSHBuffer,
+    ) -> Result<(), Error> {
         let payload_start = offset + PACKET_LENGTH_LEN + PADDING_LENGTH_LEN;
         let payload_end = payload_start + payload_len;
 
@@ -263,15 +274,16 @@ pub(crate) trait SealingKey {
         let (plaintext, tag) =
             buffer.buffer[offset..].split_at_mut(PACKET_LENGTH_LEN + packet_length);
 
-        self.seal(buffer.seqn.0, plaintext, tag);
+        self.seal(buffer.seqn.0, plaintext, tag)?;
 
         buffer.bytes += payload_len;
         // Sequence numbers are on 32 bits and wrap.
         // https://tools.ietf.org/html/rfc4253#section-6.4
         buffer.seqn += Wrapping(1);
+        Ok(())
     }
 
-    fn write(&mut self, payload: &[u8], buffer: &mut SSHBuffer) {
+    fn write(&mut self, payload: &[u8], buffer: &mut SSHBuffer) -> Result<(), Error> {
         // https://tools.ietf.org/html/rfc4253#section-6
         //
         // The variables `payload`, `packet_length` and `padding_length` refer
@@ -305,12 +317,16 @@ pub(crate) trait SealingKey {
         let (plaintext, tag) =
             buffer.buffer[offset..].split_at_mut(PACKET_LENGTH_LEN + packet_length);
 
-        self.seal(buffer.seqn.0, plaintext, tag);
+        if let Err(e) = self.seal(buffer.seqn.0, plaintext, tag) {
+            buffer.buffer.truncate(offset);
+            return Err(e);
+        }
 
         buffer.bytes += payload.len();
         // Sequence numbers are on 32 bits and wrap.
         // https://tools.ietf.org/html/rfc4253#section-6.4
         buffer.seqn += Wrapping(1);
+        Ok(())
     }
 }
 
@@ -329,7 +345,7 @@ pub(crate) async fn read<R: AsyncRead + Unpin>(
             buffer.buffer.clear();
             buffer.buffer.extend_from_slice(&len);
             trace!("reading, seqn = {seqn:?}");
-            let len = cipher.decrypt_packet_length(seqn, &len);
+            let len = cipher.decrypt_packet_length(seqn, &len)?;
             let len = BigEndian::read_u32(&len) as usize;
 
             if len > MAXIMUM_PACKET_LEN {
@@ -415,18 +431,23 @@ mod tests {
 
     #[tokio::test]
     async fn read_accepts_shortest_3des_etm_packet() {
-        let key = [1; 24];
+        // Three distinct DES keys, none of them weak.
+        let key = hex_literal::hex!("0123456789abcdef 23456789abcdef01 456789abcdef0123");
         let iv = [2; 8];
         let mac_key = [3; 64];
-        let mut sealing_key = _3DES_CBC.make_sealing_key(&key, &iv, &mac_key, &_HMAC_SHA512_ETM);
-        let mut opening_key = _3DES_CBC.make_opening_key(&key, &iv, &mac_key, &_HMAC_SHA512_ETM);
+        let mut sealing_key = _3DES_CBC
+            .make_sealing_key(&key, &iv, &mac_key, &_HMAC_SHA512_ETM)
+            .unwrap();
+        let mut opening_key = _3DES_CBC
+            .make_opening_key(&key, &iv, &mac_key, &_HMAC_SHA512_ETM)
+            .unwrap();
 
         // With EtM the packet_length is not encrypted, so with 8-byte blocks
         // OpenSSH sends packet_length 8 for a one-byte payload: the padding
         // length, the payload and six bytes of padding.
         let mut packet = vec![0, 0, 0, 8, 6, 52, 0, 0, 0, 0, 0, 0];
         let mut tag = vec![0; sealing_key.tag_len()];
-        sealing_key.seal(0, &mut packet, &mut tag);
+        sealing_key.seal(0, &mut packet, &mut tag).unwrap();
         packet.extend_from_slice(&tag);
 
         let mut buffer = SSHBuffer::new();

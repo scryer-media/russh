@@ -172,7 +172,7 @@ fn test_write_packet_matches_clear_cipher_write_output() {
 
     let mut expected = SSHBuffer::new();
     let mut clear = cipher::clear::Key {};
-    clear.write(&payload, &mut expected);
+    clear.write(&payload, &mut expected).unwrap();
 
     let mut writer = PacketWriter::clear();
     writer
@@ -259,7 +259,7 @@ fn test_write_packet_compressed_matches_clear_cipher_output() {
     let mut compress = zlib_compress();
     let mut compressed = Vec::new();
     let packet = compress.compress(&payload, &mut compressed).unwrap();
-    clear.write(packet, &mut expected);
+    clear.write(packet, &mut expected).unwrap();
 
     let mut writer = PacketWriter::new(Box::new(cipher::clear::Key {}), zlib_compress());
     writer
@@ -467,9 +467,13 @@ impl PacketWriter {
                     debug!("> msg type {message_type:?}, len {payload_len}");
                 }
 
-                self.cipher
-                    .finish_packet(offset, payload_len, &mut self.write_buffer);
-                Ok(())
+                let finished =
+                    self.cipher
+                        .finish_packet(offset, payload_len, &mut self.write_buffer);
+                if finished.is_err() {
+                    self.write_buffer.buffer.truncate(offset);
+                }
+                finished
             }
             Err(err) => {
                 self.write_buffer.buffer.truncate(offset);
@@ -493,9 +497,13 @@ impl PacketWriter {
                     return Ok(());
                 }
 
-                self.cipher
-                    .finish_packet(offset, payload_len, &mut self.write_buffer);
-                Ok(())
+                let finished =
+                    self.cipher
+                        .finish_packet(offset, payload_len, &mut self.write_buffer);
+                if finished.is_err() {
+                    self.write_buffer.buffer.truncate(offset);
+                }
+                finished
             }
             Err(err) => {
                 self.write_buffer.buffer.truncate(offset);
@@ -508,7 +516,7 @@ impl PacketWriter {
         if let Some(message_type) = buf.first() {
             debug!("> msg type {message_type:?}, len {}", buf.len());
             if matches!(&self.compress, Compress::None) {
-                self.cipher.write(buf, &mut self.write_buffer);
+                self.cipher.write(buf, &mut self.write_buffer)?;
             } else {
                 self.write_compressed_payload_into_output(buf)?;
             }

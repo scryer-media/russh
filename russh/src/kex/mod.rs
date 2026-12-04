@@ -548,7 +548,7 @@ pub(crate) fn compute_keys<D: KexHash>(
                     )?;
 
                     let local_to_remote =
-                        cipher.make_sealing_key(&key, &nonce, &mac, *local_to_remote_mac);
+                        cipher.make_sealing_key(&key, &nonce, &mac, *local_to_remote_mac)?;
 
                     compute_key(remote_to_local, &mut key, cipher.key_len())?;
                     compute_key(remote_to_local_nonce, &mut nonce, cipher.nonce_len())?;
@@ -558,7 +558,7 @@ pub(crate) fn compute_keys<D: KexHash>(
                         remote_to_local_mac.key_len(),
                     )?;
                     let remote_to_local =
-                        cipher.make_opening_key(&key, &nonce, &mac, *remote_to_local_mac);
+                        cipher.make_opening_key(&key, &nonce, &mac, *remote_to_local_mac)?;
 
                     Ok(super::cipher::CipherPair {
                         local_to_remote,

@@ -11,101 +11,50 @@
 // limitations under the License.
 //
 
-use std::convert::TryInto;
-use std::marker::PhantomData;
+//! Ciphers that are paired with a separate MAC: `aes*-ctr`, and through
+//! [`super::cbc`] `aes*-cbc` and `3des-cbc`.
 
-use aes::cipher::{
-    InOutBuf, Iv, IvSizeUser, Key, KeyIvInit, KeySizeUser, StreamCipher, StreamCipherError,
-    StreamCipherSeek,
-};
-#[allow(deprecated)]
-use rand_core::Rng;
+use aws_lc_rs::cipher::{Algorithm, EncryptingKey, EncryptionContext, UnboundCipherKey};
+use aws_lc_rs::iv::FixedLength;
+use zeroize::Zeroize;
 
 use super::super::Error;
 use super::PACKET_LENGTH_LEN;
-use crate::keys::key::safe_rng;
+use crate::keys::key::fill_random;
 use crate::mac::{Mac, MacAlgorithm};
 
-fn new_cipher_from_slices<C: KeyIvInit>(k: &[u8], n: &[u8]) -> C {
-    #[allow(clippy::expect_used)]
-    C::new(
-        <&Key<C>>::try_from(k).expect("key length matches"),
-        <&Iv<C>>::try_from(n).expect("iv length matches"),
-    )
+/// The block chaining mode of an [`SshBlockCipher`].
+#[derive(Clone, Copy)]
+pub(crate) enum Mode {
+    Ctr,
+    #[cfg(feature = "aes-cbc")]
+    Cbc,
 }
 
-/// Cloneable wrapper for `Ctr128BE<>`
-pub struct CtrWrapper<C>
-where
-    C: KeyIvInit,
-{
-    key: Key<C>,
-    initial_iv: Iv<C>,
-    pos: u64,
+/// A cipher algorithm with its key length and mode.
+pub struct SshBlockCipher {
+    algorithm: &'static Algorithm,
+    key_len: usize,
+    mode: Mode,
 }
 
-impl<C: KeyIvInit> Clone for CtrWrapper<C> {
-    fn clone(&self) -> Self {
+impl SshBlockCipher {
+    pub(crate) const fn new(algorithm: &'static Algorithm, key_len: usize, mode: Mode) -> Self {
         Self {
-            key: self.key.clone(),
-            initial_iv: self.initial_iv.clone(),
-            pos: self.pos,
+            algorithm,
+            key_len,
+            mode,
         }
     }
 }
 
-impl<C: KeyIvInit> KeySizeUser for CtrWrapper<C> {
-    type KeySize = <C as KeySizeUser>::KeySize;
-}
-
-impl<C: KeyIvInit> IvSizeUser for CtrWrapper<C> {
-    type IvSize = <C as IvSizeUser>::IvSize;
-}
-
-impl<C: KeyIvInit> KeyIvInit for CtrWrapper<C> {
-    fn new(key: &Key<Self>, iv: &Iv<Self>) -> Self {
-        Self {
-            key: key.clone(),
-            initial_iv: iv.clone(),
-            pos: 0,
-        }
-    }
-}
-
-impl<C: KeyIvInit + StreamCipher + StreamCipherSeek> StreamCipher for CtrWrapper<C> {
-    fn check_remaining(&self, _data_len: usize) -> Result<(), StreamCipherError> {
-        Ok(())
-    }
-
-    fn unchecked_apply_keystream_inout(&mut self, buf: InOutBuf<'_, '_, u8>) {
-        let mut cipher = C::new(&self.key, &self.initial_iv);
-        cipher.seek(self.pos);
-        cipher.unchecked_apply_keystream_inout(buf);
-        self.pos = cipher.current_pos();
-    }
-
-    fn unchecked_write_keystream(&mut self, buf: &mut [u8]) {
-        let mut cipher = C::new(&self.key, &self.initial_iv);
-        cipher.seek(self.pos);
-        cipher.unchecked_write_keystream(buf);
-        self.pos = cipher.current_pos();
-    }
-}
-
-pub struct SshBlockCipher<C: BlockStreamCipher + PacketLengthProbe + KeySizeUser + IvSizeUser>(
-    pub PhantomData<C>,
-);
-
-impl<
-    C: BlockStreamCipher + PacketLengthProbe + KeySizeUser + IvSizeUser + KeyIvInit + Send + 'static,
-> super::Cipher for SshBlockCipher<C>
-{
+impl super::Cipher for SshBlockCipher {
     fn key_len(&self) -> usize {
-        C::key_size()
+        self.key_len
     }
 
     fn nonce_len(&self) -> usize {
-        C::iv_size()
+        self.algorithm.block_len()
     }
 
     fn needs_mac(&self) -> bool {
@@ -118,10 +67,18 @@ impl<
         n: &[u8],
         m: &[u8],
         mac: &dyn MacAlgorithm,
-    ) -> Box<dyn super::OpeningKey + Send> {
-        Box::new(OpeningKey {
-            cipher: new_cipher_from_slices::<C>(k, n),
-            mac: mac.make_mac(m),
+    ) -> Result<Box<dyn super::OpeningKey + Send>, Error> {
+        let mac = mac.make_mac(m);
+        Ok(match self.mode {
+            Mode::Ctr => Box::new(OpeningKey {
+                cipher: Ctr::new(self.algorithm, k, n)?,
+                mac,
+            }),
+            #[cfg(feature = "aes-cbc")]
+            Mode::Cbc => Box::new(OpeningKey {
+                cipher: super::cbc::CbcDecryptor::new(self.algorithm, k, n)?,
+                mac,
+            }),
         })
     }
 
@@ -131,27 +88,136 @@ impl<
         n: &[u8],
         m: &[u8],
         mac: &dyn MacAlgorithm,
-    ) -> Box<dyn super::SealingKey + Send> {
-        Box::new(SealingKey {
-            cipher: new_cipher_from_slices::<C>(k, n),
-            mac: mac.make_mac(m),
+    ) -> Result<Box<dyn super::SealingKey + Send>, Error> {
+        let mac = mac.make_mac(m);
+        Ok(match self.mode {
+            Mode::Ctr => Box::new(SealingKey {
+                cipher: Ctr::new(self.algorithm, k, n)?,
+                mac,
+            }),
+            #[cfg(feature = "aes-cbc")]
+            Mode::Cbc => Box::new(SealingKey {
+                cipher: super::cbc::CbcEncryptor::new(self.algorithm, k, n)?,
+                mac,
+            }),
         })
     }
 }
 
-pub struct OpeningKey<C: BlockStreamCipher + PacketLengthProbe> {
+/// Encrypts packets in place, carrying the chaining state from one packet to
+/// the next.
+pub(crate) trait Encrypt {
+    fn encrypt(&mut self, data: &mut [u8]) -> Result<(), Error>;
+}
+
+/// Decrypts packets in place, carrying the chaining state from one packet to
+/// the next.
+pub(crate) trait Decrypt {
+    fn decrypt(&mut self, data: &mut [u8]) -> Result<(), Error>;
+
+    /// Decrypts the first block of the next packet to read its length,
+    /// without advancing the state: the block is decrypted again with the
+    /// rest of the packet.
+    fn decrypt_packet_length_block(&self, first_block: &mut [u8; 16]) -> Result<(), Error>;
+}
+
+/// AES in counter mode, with the 128-bit big-endian counter of RFC 4344
+/// section 4 that wraps modulo 2^128.
+pub(crate) struct Ctr {
+    key: EncryptingKey,
+    initial_counter: u128,
+    /// Bytes of keystream used so far.
+    position: u128,
+}
+
+const AES_BLOCK_LEN: usize = 16;
+
+impl Ctr {
+    fn new(algorithm: &'static Algorithm, key: &[u8], iv: &[u8]) -> Result<Self, Error> {
+        let initial_counter = <[u8; AES_BLOCK_LEN]>::try_from(iv)
+            .map(u128::from_be_bytes)
+            .map_err(|_| Error::Kex)?;
+        let key = UnboundCipherKey::new(algorithm, key)
+            .and_then(EncryptingKey::ctr)
+            .map_err(|_| Error::Kex)?;
+        Ok(Self {
+            key,
+            initial_counter,
+            position: 0,
+        })
+    }
+
+    /// XORs `data` with the keystream starting at byte `position`, and
+    /// returns the position after it.
+    fn apply_keystream_at(&self, position: u128, data: &mut [u8]) -> Result<u128, Error> {
+        let len = data.len() as u128;
+        let block_len = AES_BLOCK_LEN as u128;
+        let mut block = position / block_len;
+        #[allow(clippy::cast_possible_truncation)] // less than a block
+        let offset = (position % block_len) as usize;
+        let mut rest = data;
+
+        if offset != 0 {
+            // Finish the partly used keystream block.
+            let mut keystream = [0u8; AES_BLOCK_LEN];
+            self.encrypt_at(block, &mut keystream)?;
+            let used = rest.len().min(AES_BLOCK_LEN - offset);
+            let (head, tail) = rest.split_at_mut(used);
+            for (byte, k) in head.iter_mut().zip(keystream.iter().skip(offset)) {
+                *byte ^= k;
+            }
+            keystream.zeroize();
+            block = block.wrapping_add(1);
+            rest = tail;
+        }
+        if !rest.is_empty() {
+            self.encrypt_at(block, rest)?;
+        }
+        Ok(position.wrapping_add(len))
+    }
+
+    fn encrypt_at(&self, block: u128, data: &mut [u8]) -> Result<(), Error> {
+        let counter = self.initial_counter.wrapping_add(block);
+        self.key
+            .less_safe_encrypt(
+                data,
+                EncryptionContext::Iv128(FixedLength::from(counter.to_be_bytes())),
+            )
+            .map(|_| ())
+            .map_err(|_| Error::Inconsistent)
+    }
+}
+
+impl Encrypt for Ctr {
+    fn encrypt(&mut self, data: &mut [u8]) -> Result<(), Error> {
+        self.position = self.apply_keystream_at(self.position, data)?;
+        Ok(())
+    }
+}
+
+impl Decrypt for Ctr {
+    fn decrypt(&mut self, data: &mut [u8]) -> Result<(), Error> {
+        self.position = self.apply_keystream_at(self.position, data)?;
+        Ok(())
+    }
+
+    fn decrypt_packet_length_block(&self, first_block: &mut [u8; 16]) -> Result<(), Error> {
+        self.apply_keystream_at(self.position, first_block)
+            .map(|_| ())
+    }
+}
+
+pub struct OpeningKey<C: Decrypt> {
     pub(crate) cipher: C,
     pub(crate) mac: Box<dyn Mac + Send>,
 }
 
-pub struct SealingKey<C: BlockStreamCipher> {
+pub struct SealingKey<C: Encrypt> {
     pub(crate) cipher: C,
     pub(crate) mac: Box<dyn Mac + Send>,
 }
 
-impl<C: BlockStreamCipher + PacketLengthProbe + KeySizeUser + IvSizeUser> super::OpeningKey
-    for OpeningKey<C>
-{
+impl<C: Decrypt> super::OpeningKey for OpeningKey<C> {
     fn packet_length_to_read_for_block_length(&self) -> usize {
         16
     }
@@ -160,23 +226,18 @@ impl<C: BlockStreamCipher + PacketLengthProbe + KeySizeUser + IvSizeUser> super:
         &self,
         _sequence_number: u32,
         encrypted_packet_length: &[u8],
-    ) -> [u8; 4] {
-        let mut first_block = [0u8; 16];
-        // Fine because of self.packet_length_to_read_for_block_length()
-        #[allow(clippy::indexing_slicing)]
-        first_block.copy_from_slice(&encrypted_packet_length[..16]);
-
-        if self.mac.is_etm() {
-            // Fine because of self.packet_length_to_read_for_block_length()
-            #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
-            encrypted_packet_length[..4].try_into().unwrap()
-        } else {
-            self.cipher.decrypt_packet_length_block(&mut first_block);
-
-            // Fine because of self.packet_length_to_read_for_block_length()
-            #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
-            first_block[..4].try_into().unwrap()
+    ) -> Result<[u8; 4], Error> {
+        let mut first_block = encrypted_packet_length
+            .get(..16)
+            .and_then(|block| <[u8; 16]>::try_from(block).ok())
+            .ok_or(Error::Inconsistent)?;
+        if !self.mac.is_etm() {
+            self.cipher.decrypt_packet_length_block(&mut first_block)?;
         }
+        let mut length = [0u8; PACKET_LENGTH_LEN];
+        #[allow(clippy::indexing_slicing)] // 4 of 16 bytes
+        length.copy_from_slice(&first_block[..PACKET_LENGTH_LEN]);
+        Ok(length)
     }
 
     fn tag_len(&self) -> usize {
@@ -188,7 +249,10 @@ impl<C: BlockStreamCipher + PacketLengthProbe + KeySizeUser + IvSizeUser> super:
         sequence_number: u32,
         ciphertext_and_tag: &'a mut [u8],
     ) -> Result<&'a [u8], Error> {
-        let ciphertext_len = ciphertext_and_tag.len() - self.tag_len();
+        let ciphertext_len = ciphertext_and_tag
+            .len()
+            .checked_sub(self.tag_len())
+            .ok_or(Error::PacketAuth)?;
         let (ciphertext_in_plaintext_out, tag) = ciphertext_and_tag.split_at_mut(ciphertext_len);
         if self.mac.is_etm() {
             if !self
@@ -197,11 +261,16 @@ impl<C: BlockStreamCipher + PacketLengthProbe + KeySizeUser + IvSizeUser> super:
             {
                 return Err(Error::PacketAuth);
             }
-            #[allow(clippy::indexing_slicing)]
+            let encrypted = ciphertext_in_plaintext_out
+                .get_mut(PACKET_LENGTH_LEN..)
+                .ok_or(Error::PacketAuth)?;
             self.cipher
-                .decrypt_data(&mut ciphertext_in_plaintext_out[PACKET_LENGTH_LEN..]);
+                .decrypt(encrypted)
+                .map_err(|_| Error::DecryptionError)?;
         } else {
-            self.cipher.decrypt_data(ciphertext_in_plaintext_out);
+            self.cipher
+                .decrypt(ciphertext_in_plaintext_out)
+                .map_err(|_| Error::DecryptionError)?;
 
             if !self
                 .mac
@@ -216,7 +285,7 @@ impl<C: BlockStreamCipher + PacketLengthProbe + KeySizeUser + IvSizeUser> super:
     }
 }
 
-impl<C: BlockStreamCipher + KeySizeUser + IvSizeUser> super::SealingKey for SealingKey<C> {
+impl<C: Encrypt> super::SealingKey for SealingKey<C> {
     fn padding_length(&self, payload: &[u8]) -> usize {
         let block_size = 16;
 
@@ -241,7 +310,7 @@ impl<C: BlockStreamCipher + KeySizeUser + IvSizeUser> super::SealingKey for Seal
     }
 
     fn fill_padding(&self, padding_out: &mut [u8]) {
-        safe_rng().fill_bytes(padding_out);
+        fill_random(padding_out);
     }
 
     fn tag_len(&self) -> usize {
@@ -253,80 +322,93 @@ impl<C: BlockStreamCipher + KeySizeUser + IvSizeUser> super::SealingKey for Seal
         sequence_number: u32,
         plaintext_in_ciphertext_out: &mut [u8],
         tag_out: &mut [u8],
-    ) {
+    ) -> Result<(), Error> {
         if self.mac.is_etm() {
-            #[allow(clippy::indexing_slicing)]
-            self.cipher
-                .encrypt_data(&mut plaintext_in_ciphertext_out[PACKET_LENGTH_LEN..]);
+            let encrypted = plaintext_in_ciphertext_out
+                .get_mut(PACKET_LENGTH_LEN..)
+                .ok_or(Error::Inconsistent)?;
+            self.cipher.encrypt(encrypted)?;
             self.mac
                 .compute(sequence_number, plaintext_in_ciphertext_out, tag_out);
         } else {
             self.mac
                 .compute(sequence_number, plaintext_in_ciphertext_out, tag_out);
-            self.cipher.encrypt_data(plaintext_in_ciphertext_out);
+            self.cipher.encrypt(plaintext_in_ciphertext_out)?;
         }
-    }
-}
-
-pub trait BlockStreamCipher {
-    fn encrypt_data(&mut self, data: &mut [u8]);
-    fn decrypt_data(&mut self, data: &mut [u8]);
-}
-
-pub(crate) trait PacketLengthProbe {
-    fn decrypt_packet_length_block(&self, first_block: &mut [u8; 16]);
-}
-
-impl<T: StreamCipher> BlockStreamCipher for T {
-    fn encrypt_data(&mut self, data: &mut [u8]) {
-        self.apply_keystream(data);
-    }
-
-    fn decrypt_data(&mut self, data: &mut [u8]) {
-        self.apply_keystream(data);
-    }
-}
-
-impl<T: StreamCipher + Clone> PacketLengthProbe for T {
-    fn decrypt_packet_length_block(&self, first_block: &mut [u8; 16]) {
-        let mut cipher = self.clone();
-        cipher.apply_keystream(first_block);
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use aes::Aes128;
-    use aes::cipher::KeyIvInit;
-    use aes::cipher::StreamCipher;
-    use aes::cipher::{IvSizeUser, KeySizeUser};
-    use ctr::Ctr128BE;
-    use digest::typenum::U16;
+    use aws_lc_rs::cipher::AES_128;
     use tokio::io::AsyncWriteExt;
 
-    use super::{BlockStreamCipher, CtrWrapper, OpeningKey, PacketLengthProbe};
-    use crate::mac::MacAlgorithm;
+    use super::*;
     use crate::sshbuffer::SSHBuffer;
+
+    // NIST SP 800-38A, F.5.1 (CTR-AES128).
+    const KEY: [u8; 16] = hex_literal::hex!("2b7e151628aed2a6abf7158809cf4f3c");
+    const COUNTER: [u8; 16] = hex_literal::hex!("f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff");
+    const PLAINTEXT: [u8; 64] = hex_literal::hex!(
+        "6bc1bee22e409f96e93d7e117393172a ae2d8a571e03ac9c9eb76fac45af8e51"
+        "30c81c46a35ce411e5fbc1191a0a52ef f69f2445df4f9b17ad2b417be66c3710"
+    );
+    const CIPHERTEXT: [u8; 64] = hex_literal::hex!(
+        "874d6191b620e3261bef6864990db6ce 9806f66b7970fdff8617187bb9fffdff"
+        "5ae4df3edbd5d35e5b4f09020db03eab 1e031dda2fbe03d1792170a0f3009cee"
+    );
+
+    /// The keystream continues across calls of any length, including ones
+    /// that end inside a block.
+    #[test]
+    fn aes128_ctr_matches_nist_vector_in_uneven_pieces() {
+        let mut ctr = Ctr::new(&AES_128, &KEY, &COUNTER).unwrap();
+        let mut data = PLAINTEXT;
+        let mut rest = &mut data[..];
+        for len in [5, 16, 20, 23] {
+            let (piece, tail) = rest.split_at_mut(len);
+            ctr.encrypt(piece).unwrap();
+            rest = tail;
+        }
+        assert!(rest.is_empty());
+        assert_eq!(data, CIPHERTEXT);
+
+        let mut ctr = Ctr::new(&AES_128, &KEY, &COUNTER).unwrap();
+        ctr.decrypt(&mut data).unwrap();
+        assert_eq!(data, PLAINTEXT);
+    }
+
+    /// The counter is one 128-bit big-endian integer that wraps to zero.
+    #[test]
+    fn counter_wraps_modulo_2_128() {
+        let mut wrapping = Ctr::new(&AES_128, &KEY, &[0xff; 16]).unwrap();
+        let mut keystream = [0u8; 32];
+        wrapping.encrypt(&mut keystream).unwrap();
+
+        let mut from_zero = Ctr::new(&AES_128, &KEY, &[0; 16]).unwrap();
+        let mut expected = [0u8; 16];
+        from_zero.encrypt(&mut expected).unwrap();
+        assert_eq!(keystream[16..], expected);
+    }
 
     #[test]
     fn stream_cipher_probe_does_not_advance_cipher_state() {
-        let plaintext = *b"0123456789ABCDEF";
-        let key = fixture_bytes::<16>(7);
-        let iv = fixture_bytes::<16>(3);
+        let mut ctr = Ctr::new(&AES_128, &KEY, &COUNTER).unwrap();
+        let mut probed = [0u8; 16];
+        probed.copy_from_slice(&CIPHERTEXT[..16]);
+        ctr.decrypt_packet_length_block(&mut probed).unwrap();
+        assert_eq!(probed[..], PLAINTEXT[..16]);
 
-        let mut encryptor = CtrWrapper::<Ctr128BE<Aes128>>::new(&key.into(), &iv.into());
-        let mut ciphertext = plaintext;
-        encryptor.apply_keystream(&mut ciphertext);
+        let mut data = CIPHERTEXT;
+        ctr.decrypt(&mut data).unwrap();
+        assert_eq!(data, PLAINTEXT);
+    }
 
-        let cipher = CtrWrapper::<Ctr128BE<Aes128>>::new(&key.into(), &iv.into());
-        let mut probed_block = ciphertext;
-        cipher.decrypt_packet_length_block(&mut probed_block);
-        assert_eq!(probed_block, plaintext);
-
-        let mut decrypted = ciphertext;
-        let mut cipher_after_probe = cipher;
-        cipher_after_probe.decrypt_data(&mut decrypted);
-        assert_eq!(decrypted, plaintext);
+    #[test]
+    fn wrong_key_or_counter_length_is_refused() {
+        assert!(Ctr::new(&AES_128, &KEY[..15], &COUNTER).is_err());
+        assert!(Ctr::new(&AES_128, &KEY, &COUNTER[..15]).is_err());
     }
 
     #[test]
@@ -334,11 +416,10 @@ mod tests {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        let opening = OpeningKey {
-            cipher: OwnedStateCipher::new(),
+        let mut opening = OpeningKey {
+            cipher: OwnedStateCipher,
             mac: crate::mac::_NONE.make_mac(&[]),
         };
-        let mut opening = opening;
         let mut buffer = SSHBuffer::new();
         let bytes_read = runtime
             .block_on(async {
@@ -353,57 +434,24 @@ mod tests {
         Ok(())
     }
 
-    struct OwnedStateCipher {
-        packet_length: Box<[u8; 4]>,
-    }
+    /// Reports a packet length of 12 when probed and 13 once the packet is
+    /// decrypted, so a read that used the decrypted value would ask for one
+    /// byte more than the stream holds.
+    struct OwnedStateCipher;
 
-    impl OwnedStateCipher {
-        fn new() -> Self {
-            Self {
-                packet_length: Box::new([0, 0, 0, 13]),
-            }
-        }
-    }
-
-    impl Clone for OwnedStateCipher {
-        fn clone(&self) -> Self {
-            Self {
-                packet_length: Box::new([0, 0, 0, 12]),
-            }
-        }
-    }
-
-    impl KeySizeUser for OwnedStateCipher {
-        type KeySize = U16;
-    }
-
-    impl IvSizeUser for OwnedStateCipher {
-        type IvSize = U16;
-    }
-
-    impl BlockStreamCipher for OwnedStateCipher {
-        fn encrypt_data(&mut self, _data: &mut [u8]) {}
-
-        fn decrypt_data(&mut self, data: &mut [u8]) {
+    impl Decrypt for OwnedStateCipher {
+        fn decrypt(&mut self, data: &mut [u8]) -> Result<(), Error> {
             if let Some(prefix) = data.get_mut(..4) {
-                prefix.copy_from_slice(&self.packet_length[..]);
+                prefix.copy_from_slice(&[0, 0, 0, 13]);
             }
+            Ok(())
         }
-    }
 
-    impl PacketLengthProbe for OwnedStateCipher {
-        fn decrypt_packet_length_block(&self, first_block: &mut [u8; 16]) {
+        fn decrypt_packet_length_block(&self, first_block: &mut [u8; 16]) -> Result<(), Error> {
             if let Some(prefix) = first_block.get_mut(..4) {
                 prefix.copy_from_slice(&[0, 0, 0, 12]);
             }
+            Ok(())
         }
-    }
-
-    fn fixture_bytes<const N: usize>(seed: u8) -> [u8; N] {
-        let mut bytes = [0; N];
-        for (i, byte) in bytes.iter_mut().enumerate() {
-            *byte = seed.wrapping_add(i as u8);
-        }
-        bytes
     }
 }

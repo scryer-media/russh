@@ -32,12 +32,10 @@ bytes.workspace = true
 cbc = { version = "0.2" }
 cipher = "0.5.1" # only pinned due to a cargo-minimal-versions failure in 0.5.0
 criterion = { version = "0.7", optional = true, features = ["html_reports"] }
-ctr = "0.10"
 crypto-bigint = { version = "0.7.3", features = ["alloc"], optional = true }
 data-encoding = "2.3"
 delegate.workspace = true
 der = "0.8"
-des = { version = "0.9", optional = true }
 digest.workspace = true
 ecdsa = { version = "0.17", optional = true }
 ed25519-dalek = { version = "3", features = ["alloc", "rand_core", "pkcs8"] }
@@ -117,7 +115,7 @@ default = [
 # from AWS-LC.
 aws-lc-rs = ["dep:aws-lc-rs"]
 # Danger: 3DES cipher is insecure.
-des = ["dep:des", "aes-cbc"]
+des = ["aws-lc-rs/legacy-des", "aes-cbc"]
 # Danger: DSA algorithm is insecure.
 dsa = ["ssh-key/dsa"]
 rsa = ["dep:rsa", "dep:pkcs1", "dep:crypto-bigint", "dep:md5", "ssh-key/rsa"]
