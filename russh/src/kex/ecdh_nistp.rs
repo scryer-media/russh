@@ -11,10 +11,11 @@ use log::debug;
 use p256::NistP256;
 use p384::NistP384;
 use p521::NistP521;
-use sha2::{Digest, Sha256, Sha384, Sha512};
 use ssh_encoding::{Encode, Writer};
 
-use super::{KexAlgorithm, SharedSecret as KexSharedSecret, encode_mpint};
+use super::{
+    KexAlgorithm, KexHash, SharedSecret as KexSharedSecret, Sha256, Sha384, Sha512, encode_mpint,
+};
 use crate::kex::{KexAlgorithmImplementor, KexType, compute_keys};
 use crate::mac::{self};
 use crate::session::Exchange;
@@ -60,13 +61,13 @@ impl KexType for EcdhNistP521KexType {
 }
 
 #[doc(hidden)]
-pub struct EcdhNistPKex<C: Curve + CurveArithmetic, D: Digest> {
+pub struct EcdhNistPKex<C: Curve + CurveArithmetic, D: KexHash> {
     local_secret: Option<EphemeralSecret<C>>,
     shared_secret: Option<SharedSecret<C>>,
     _digest: PhantomData<D>,
 }
 
-impl<C: Curve + CurveArithmetic, D: Digest> std::fmt::Debug for EcdhNistPKex<C, D> {
+impl<C: Curve + CurveArithmetic, D: KexHash> std::fmt::Debug for EcdhNistPKex<C, D> {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(
             f,
@@ -75,7 +76,7 @@ impl<C: Curve + CurveArithmetic, D: Digest> std::fmt::Debug for EcdhNistPKex<C, 
     }
 }
 
-impl<C: Curve + CurveArithmetic, D: Digest> KexAlgorithmImplementor for EcdhNistPKex<C, D>
+impl<C: Curve + CurveArithmetic, D: KexHash> KexAlgorithmImplementor for EcdhNistPKex<C, D>
 where
     C: PointCompression,
     FieldBytesSize<C>: ModulusSize,
@@ -106,7 +107,7 @@ where
                 .map_err(|_| crate::Error::Inconsistent)?
         };
 
-        let server_secret = elliptic_curve::ecdh::EphemeralSecret::<C>::generate_from_rng(&mut rand::rng());
+        let server_secret = elliptic_curve::ecdh::EphemeralSecret::<C>::generate_from_rng(&mut crate::keys::key::AwsLcRng);
         let server_pubkey = server_secret.public_key();
 
         // fill exchange.
@@ -125,7 +126,7 @@ where
         client_ephemeral: &mut Vec<u8>,
         writer: &mut impl Writer,
     ) -> Result<(), crate::Error> {
-        let client_secret = elliptic_curve::ecdh::EphemeralSecret::<C>::generate_from_rng(&mut rand::rng());
+        let client_secret = elliptic_curve::ecdh::EphemeralSecret::<C>::generate_from_rng(&mut crate::keys::key::AwsLcRng);
         let client_pubkey = client_secret.public_key();
 
         // fill exchange.
@@ -174,10 +175,7 @@ where
             encode_mpint(shared.raw_secret_bytes(), buffer)?;
         }
 
-        let mut hasher = D::new();
-        hasher.update(&buffer);
-
-        Ok(hasher.finalize().to_vec())
+        Ok(super::hash::<D>(buffer).as_ref().to_vec())
     }
 
     fn compute_keys(

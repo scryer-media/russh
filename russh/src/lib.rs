@@ -87,10 +87,8 @@
 //! messages sent through a `server::Handle` are processed when there
 //! is no incoming packet to read.
 
-#[cfg(not(any(feature = "ring", feature = "aws-lc-rs")))]
-compile_error!(
-    "`russh` requires enabling either the `ring` or `aws-lc-rs` feature as a crypto backend."
-);
+#[cfg(not(feature = "aws-lc-rs"))]
+compile_error!("`russh` requires the `aws-lc-rs` feature: AWS-LC is its crypto backend.");
 
-#[cfg(any(feature = "ring", feature = "aws-lc-rs"))]
+#[cfg(feature = "aws-lc-rs")]
 include!("lib_inner.rs");

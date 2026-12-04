@@ -1,0 +1,71 @@
+# Derived from RustCrypto's ssh-key 0.7.0-rc.12
+# (https://github.com/RustCrypto/SSH, commit 9a7a73baf33d83dd3d8b8b862c417a04c1e613eb).
+[package]
+name = "russh-ssh-key"
+version = "0.7.0-rc.12"
+description = """
+SSH key and certificate formats for russh, derived from RustCrypto's ssh-key:
+OpenSSH and PuTTY private keys, public keys, certificates, `authorized_keys`,
+`known_hosts` and "sshsig" signatures.
+"""
+authors = ["RustCrypto Developers"]
+license = "Apache-2.0 OR MIT"
+repository = "https://github.com/warp-tech/russh"
+keywords = ["crypto", "certificate", "openssh", "ssh", "sshsig"]
+edition = "2024"
+rust-version = "1.89"
+
+[lib]
+name = "ssh_key"
+
+[dependencies]
+aws-lc-rs = { version = "1.19", default-features = false, features = ["alloc", "aws-lc-sys"] }
+# For ChaCha20 and Poly1305, which aws-lc-rs does not expose on their own.
+aws-lc-sys = { version = "0.47", default-features = false }
+ctutils = { version = "0.4.8", default-features = false }
+encoding = { package = "ssh-encoding", version = "0.3", features = ["base64", "digest", "pem", "ctutils", "zeroize"] }
+sha2 = { version = "0.11", default-features = false }
+signature = { version = "3", default-features = false }
+zeroize = { version = "1.9", default-features = false }
+
+# optional dependencies
+argon2 = { version = "0.6", optional = true, default-features = false, features = ["alloc"] }
+bcrypt-pbkdf = { version = "0.11", optional = true, default-features = false, features = ["alloc"] }
+dsa = { version = "0.7", optional = true, default-features = false, features = ["hazmat"] }
+getrandom = { version = "0.4", optional = true, default-features = false, features = ["sys_rng"] }
+p256 = { version = "0.14", optional = true, default-features = false, features = ["ecdsa"] }
+p384 = { version = "0.14", optional = true, default-features = false, features = ["ecdsa"] }
+p521 = { version = "0.14", optional = true, default-features = false, features = ["ecdsa"] }
+rand_core = { version = "0.10", optional = true, default-features = false }
+rsa = { version = "0.10", optional = true, default-features = false, features = ["pkcs1v15"] }
+serde = { version = "1.0.16", optional = true }
+sha1 = { version = "0.11", optional = true, default-features = false, features = ["oid"] }
+
+[dev-dependencies]
+hex-literal = "1"
+chacha20 = { version = "0.10", features = ["rng"] }
+getrandom = { version = "0.4", features = ["sys_rng"] }
+
+[features]
+default = ["ecdsa", "rand_core", "std"]
+alloc = ["encoding/alloc", "signature/alloc", "zeroize/alloc", ]
+std = ["alloc"]
+
+crypto = ["ed25519", "p256", "p384", "p521", "rsa"] # NOTE: `dsa` is obsolete/weak
+dsa = ["dep:dsa", "dep:sha1", "alloc", "encoding/bigint", "signature/rand_core"]
+ecdsa = []
+ed25519 = ["rand_core"]
+encryption = ["dep:bcrypt-pbkdf", "alloc", "rand_core"]
+getrandom = ["dep:getrandom", "rand_core"]
+mldsa44-ed25519 = ["alloc", "ed25519"]
+p256 = ["dep:p256", "ecdsa"]
+p384 = ["dep:p384", "ecdsa"]
+p521 = ["dep:p521", "ecdsa"]
+ppk = ["alloc", "dep:argon2"]
+rand_core = ["dep:rand_core"]
+rsa = ["dep:rsa", "alloc", "encoding/bigint", "rand_core"]
+sha1 = ["dep:sha1"]
+tdes = ["aws-lc-rs/legacy-des", "encryption"]
+
+[package.metadata.docs.rs]
+all-features = true

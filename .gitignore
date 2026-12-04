@@ -2,7 +2,8 @@
 .DS_Store
 .pijul
 target
-Cargo.lock
 .cargo-ok
 ca-test*
 /.vscode
+/ssh-key/tests/scratch/*
+!/ssh-key/tests/scratch/.gitkeep

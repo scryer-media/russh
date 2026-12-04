@@ -4,6 +4,7 @@ use crate::keys::pkcs8::{decode_pkcs8, encode_pkcs8_encrypted};
 
 use super::decode_secret_key;
 
+#[cfg(feature = "ecdsa")]
 #[test]
 fn test_ec_private_key() {
     let key = r#"-----BEGIN EC PRIVATE KEY-----
@@ -25,6 +26,80 @@ fn test_pkcs8_roundtrip() {
     assert_eq!(decrypted, original_key);
 }
 
+/// The Ed25519 key with seed [7; 32], as a PKCS#8 v2 `OneAsymmetricKey`
+/// with its public key: the encoding russh has always produced.
+const ED25519_PKCS8_V2: [u8; 83] = hex_literal::hex!(
+    "3051020101300506032b6570042204200707070707070707070707070707070707070707070707070707070707070707812100ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c"
+);
+
+fn ed25519_seed_7() -> PrivateKey {
+    PrivateKey::new(
+        ssh_key::private::KeypairData::Ed25519(ssh_key::private::Ed25519Keypair::from_seed(
+            &[7; 32],
+        )),
+        "",
+    )
+    .unwrap()
+}
+
+#[test]
+fn ed25519_pkcs8_encoding_is_unchanged() {
+    let key = ed25519_seed_7();
+    assert_eq!(
+        crate::keys::pkcs8::encode_pkcs8(&key).unwrap(),
+        ED25519_PKCS8_V2
+    );
+    assert_eq!(decode_pkcs8(&ED25519_PKCS8_V2, None).unwrap(), key);
+}
+
+/// A version 1 `PrivateKeyInfo`, as `openssl genpkey` writes, has no public
+/// key; it is derived from the seed.
+#[test]
+fn ed25519_pkcs8_v1_derives_the_public_key() {
+    let v1 = hex_literal::hex!(
+        "302e020100300506032b6570042204200707070707070707070707070707070707070707070707070707070707070707"
+    );
+    assert_eq!(decode_pkcs8(&v1, None).unwrap(), ed25519_seed_7());
+}
+
+/// A stored public key that the seed does not derive is refused.
+#[test]
+fn ed25519_pkcs8_with_a_mismatched_public_key_is_refused() {
+    let mut key = ED25519_PKCS8_V2;
+    if let Some(last) = key.last_mut() {
+        *last ^= 1;
+    }
+    assert!(decode_pkcs8(&key, None).is_err());
+}
+
+#[test]
+fn malformed_pkcs8_is_refused() {
+    for len in 0..ED25519_PKCS8_V2.len() {
+        assert!(decode_pkcs8(&ED25519_PKCS8_V2[..len], None).is_err());
+    }
+    // Unencrypted input with a password, and encrypted input without one.
+    assert!(decode_pkcs8(&ED25519_PKCS8_V2, Some(b"password")).is_err());
+    let encrypted = encode_pkcs8_encrypted(b"password", 10, &ed25519_seed_7()).unwrap();
+    assert!(decode_pkcs8(&encrypted, None).is_err());
+    assert!(decode_pkcs8(&encrypted, Some(b"wrong")).is_err());
+}
+
+#[test]
+fn unknown_pkcs8_algorithm_is_named() {
+    // The Ed25519 key relabelled as X25519 (1.3.101.110).
+    let mut key = ED25519_PKCS8_V2;
+    let at = key
+        .windows(3)
+        .position(|w| w == [0x2b, 0x65, 0x70])
+        .unwrap();
+    key[at + 2] = 0x6e;
+    match decode_pkcs8(&key, None) {
+        Err(crate::keys::Error::UnknownAlgorithm(oid)) => assert_eq!(oid, "1.3.101.110"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[cfg(feature = "ecdsa")]
 #[test]
 fn test_ec_private_key_with_full_domain_params() {
     // This key uses full EC domain parameters instead of a named curve OID.
@@ -48,6 +123,7 @@ b6KBhA+L9No0qBbsdpwaMewJChyf5AIft0Un3A==\n\
     });
 }
 
+#[cfg(feature = "ecdsa")]
 #[test]
 fn test_ec_p521_private_key_with_full_domain_params() {
     // P-521 key with full EC domain parameters (not named curve OID).

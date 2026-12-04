@@ -5,9 +5,7 @@ use std::path::{Path, PathBuf};
 use std::env;
 
 use data_encoding::BASE64_MIME;
-use hmac::{Hmac, KeyInit, Mac};
 use log::debug;
-use sha1::Sha1;
 
 use crate::keys::Error;
 
@@ -116,9 +114,11 @@ fn match_hostname(host: &str, pattern: &str) -> bool {
             let Some(Ok(hash)) = parts.next().map(|p| BASE64_MIME.decode(p.as_bytes())) else {
                 continue;
             };
-            if let Ok(hmac) = Hmac::<Sha1>::new_from_slice(&salt)
-                && hmac.chain_update(host).verify_slice(&hash).is_ok()
-            {
+            let key = aws_lc_rs::hmac::Key::new(
+                aws_lc_rs::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY,
+                &salt,
+            );
+            if aws_lc_rs::hmac::verify(&key, host.as_bytes(), &hash).is_ok() {
                 return true;
             }
         } else if host == entry {

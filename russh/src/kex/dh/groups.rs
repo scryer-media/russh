@@ -2,6 +2,7 @@ use std::fmt::Debug;
 use std::ops::Deref;
 
 use hex_literal::hex;
+#[cfg(feature = "dh-group")]
 use num_bigint::{BigRng010, BigUint};
 
 #[derive(Clone)]
@@ -259,6 +260,7 @@ pub const DH_GROUP18: DhGroup = DhGroup {
     generator: DhGroupUInt::new(&[2]),
 };
 
+#[cfg(feature = "dh-group")]
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub(crate) struct DH {
     prime_num: BigUint,
@@ -268,6 +270,7 @@ pub(crate) struct DH {
     shared_secret: BigUint,
 }
 
+#[cfg(feature = "dh-group")]
 impl DH {
     pub fn new(group: &DhGroup) -> Self {
         Self {
@@ -281,7 +284,7 @@ impl DH {
 
     pub fn generate_private_key(&mut self, is_server: bool) -> BigUint {
         let q = (&self.prime_num - &BigUint::from(1u8)) / &BigUint::from(2u8);
-        let mut rng = rand::rng();
+        let mut rng = crate::keys::key::AwsLcRng;
         self.private_key =
             rng.random_biguint_range(&if is_server { 1u8.into() } else { 2u8.into() }, &q);
         self.private_key.clone()

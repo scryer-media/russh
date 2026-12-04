@@ -1,15 +1,60 @@
+use aws_lc_rs::agreement::{self, PrivateKey, UnparsedPublicKey, X25519};
 use byteorder::{BigEndian, ByteOrder};
-use curve25519_dalek::montgomery::MontgomeryPoint;
 use log::debug;
-use sha2::Digest;
 use ssh_encoding::{Encode, Writer};
+use zeroize::Zeroizing;
 
 use super::{
-    KexAlgorithm, KexAlgorithmImplementor, KexType, SharedSecret, compute_keys, encode_mpint,
+    KexAlgorithm, KexAlgorithmImplementor, KexType, SharedSecret, Sha256, compute_keys,
+    encode_mpint, hash,
 };
 use crate::mac::{self};
 use crate::session::Exchange;
 use crate::{CryptoVec, cipher, msg};
+
+/// Length of an X25519 public key and of its shared secret.
+pub(crate) const X25519_LEN: usize = 32;
+
+/// A fresh X25519 key pair: the private key and its encoded public key.
+pub(crate) fn x25519_keypair() -> Result<(PrivateKey, [u8; X25519_LEN]), crate::Error> {
+    let private = PrivateKey::generate(&X25519).map_err(|_| crate::Error::KexInit)?;
+    let public = private
+        .compute_public_key()
+        .map_err(|_| crate::Error::KexInit)?;
+    let public = <[u8; X25519_LEN]>::try_from(public.as_ref()).map_err(|_| crate::Error::KexInit)?;
+    Ok((private, public))
+}
+
+/// X25519 with a peer's public key, which must be exactly 32 bytes.
+///
+/// A shared secret of all zeros means the peer sent a low-order point and
+/// contributed nothing; AWS-LC refuses it, and so does the check here.
+pub(crate) fn x25519_agree(
+    private: &PrivateKey,
+    peer_public: &[u8],
+) -> Result<Zeroizing<[u8; X25519_LEN]>, crate::Error> {
+    if peer_public.len() != X25519_LEN {
+        return Err(crate::Error::Kex);
+    }
+    let shared = agreement::agree(
+        private,
+        UnparsedPublicKey::new(&X25519, peer_public),
+        crate::Error::Kex,
+        |secret| {
+            let mut out = Zeroizing::new([0u8; X25519_LEN]);
+            if secret.len() != X25519_LEN {
+                return Err(crate::Error::Kex);
+            }
+            out.copy_from_slice(secret);
+            Ok(out)
+        },
+    )?;
+    if aws_lc_rs::constant_time::verify_slices_are_equal(&shared[..], &[0u8; X25519_LEN]).is_ok() {
+        debug!("peer sent a low-order curve25519 pubkey");
+        return Err(crate::Error::Kex);
+    }
+    Ok(shared)
+}
 
 pub struct Curve25519KexType {}
 
@@ -25,8 +70,8 @@ impl KexType for Curve25519KexType {
 
 #[doc(hidden)]
 pub struct Curve25519Kex {
-    local_secret: Option<[u8; 32]>,
-    shared_secret: Option<MontgomeryPoint>,
+    local_secret: Option<PrivateKey>,
+    shared_secret: Option<Zeroizing<[u8; X25519_LEN]>>,
 }
 
 impl std::fmt::Debug for Curve25519Kex {
@@ -58,7 +103,7 @@ impl KexAlgorithmImplementor for Curve25519Kex {
             #[allow(clippy::indexing_slicing)] // length checked
             let pubkey_len = BigEndian::read_u32(&payload[1..]) as usize;
 
-            if pubkey_len != 32 {
+            if pubkey_len != X25519_LEN {
                 return Err(crate::Error::Kex);
             }
 
@@ -66,26 +111,16 @@ impl KexAlgorithmImplementor for Curve25519Kex {
                 return Err(crate::Error::Inconsistent);
             }
 
-            let mut pubkey = MontgomeryPoint([0; 32]);
             #[allow(clippy::indexing_slicing)] // length checked
-            pubkey.0.clone_from_slice(&payload[5..5 + 32]);
-            pubkey
+            &payload[5..5 + X25519_LEN]
         };
 
-        let server_secret = rand::random::<[u8; 32]>();
-        let server_pubkey = MontgomeryPoint::mul_base_clamped(server_secret);
+        let (server_secret, server_pubkey) = x25519_keypair()?;
+        let shared = x25519_agree(&server_secret, client_pubkey)?;
 
         // fill exchange.
         exchange.server_ephemeral.clear();
-        exchange
-            .server_ephemeral
-            .extend_from_slice(&server_pubkey.0);
-        let shared = client_pubkey.mul_clamped(server_secret);
-        if shared.0 == [0u8; 32] {
-            // Non-contributory: the client sent a low-order point.
-            debug!("client sent a low-order curve25519 pubkey");
-            return Err(crate::Error::Kex);
-        }
+        exchange.server_ephemeral.extend_from_slice(&server_pubkey);
         self.shared_secret = Some(shared);
         Ok(())
     }
@@ -96,15 +131,14 @@ impl KexAlgorithmImplementor for Curve25519Kex {
         client_ephemeral: &mut Vec<u8>,
         writer: &mut impl Writer,
     ) -> Result<(), crate::Error> {
-        let client_secret = rand::random::<[u8; 32]>();
-        let client_pubkey = MontgomeryPoint::mul_base_clamped(client_secret);
+        let (client_secret, client_pubkey) = x25519_keypair()?;
 
         // fill exchange.
         client_ephemeral.clear();
-        client_ephemeral.extend_from_slice(&client_pubkey.0);
+        client_ephemeral.extend_from_slice(&client_pubkey);
 
         msg::KEX_ECDH_INIT.encode(writer)?;
-        (client_pubkey.0[..]).encode(writer)?;
+        client_pubkey[..].encode(writer)?;
 
         self.local_secret = Some(client_secret);
         Ok(())
@@ -112,23 +146,12 @@ impl KexAlgorithmImplementor for Curve25519Kex {
 
     fn compute_shared_secret(&mut self, remote_pubkey_: &[u8]) -> Result<(), crate::Error> {
         let local_secret = self.local_secret.take().ok_or(crate::Error::KexInit)?;
-        if remote_pubkey_.len() != 32 {
-            return Err(crate::Error::Kex);
-        }
-        let mut remote_pubkey = MontgomeryPoint([0; 32]);
-        remote_pubkey.0.clone_from_slice(remote_pubkey_);
-        let shared = remote_pubkey.mul_clamped(local_secret);
-        if shared.0 == [0u8; 32] {
-            // Non-contributory: the server sent a low-order point.
-            debug!("server sent a low-order curve25519 pubkey");
-            return Err(crate::Error::Kex);
-        }
-        self.shared_secret = Some(shared);
+        self.shared_secret = Some(x25519_agree(&local_secret, remote_pubkey_)?);
         Ok(())
     }
 
     fn shared_secret_bytes(&self) -> Option<&[u8]> {
-        self.shared_secret.as_ref().map(|s| s.0.as_slice())
+        self.shared_secret.as_ref().map(|s| s.as_slice())
     }
 
     fn compute_exchange_hash(
@@ -149,13 +172,10 @@ impl KexAlgorithmImplementor for Curve25519Kex {
         exchange.server_ephemeral.encode(buffer)?;
 
         if let Some(ref shared) = self.shared_secret {
-            encode_mpint(&shared.0, buffer)?;
+            encode_mpint(&shared[..], buffer)?;
         }
 
-        let mut hasher = sha2::Sha256::new();
-        hasher.update(&buffer);
-
-        Ok(hasher.finalize().to_vec())
+        Ok(hash::<Sha256>(buffer).as_ref().to_vec())
     }
 
     fn compute_keys(
@@ -170,10 +190,10 @@ impl KexAlgorithmImplementor for Curve25519Kex {
         let shared_secret = self
             .shared_secret
             .as_ref()
-            .map(|x| SharedSecret::from_mpint(&x.0))
+            .map(|x| SharedSecret::from_mpint(&x[..]))
             .transpose()?;
 
-        compute_keys::<sha2::Sha256>(
+        compute_keys::<Sha256>(
             shared_secret.as_ref(),
             session_id,
             exchange_hash,
@@ -228,7 +248,70 @@ mod tests {
             shared_secret: None,
         };
         let mut exchange = Exchange::new(b"client", b"server");
-        let peer = MontgomeryPoint::mul_base_clamped(rand::random::<[u8; 32]>());
-        kex.server_dh(&mut exchange, &kex_ecdh_init(peer.0)).unwrap();
+        let (_, peer) = x25519_keypair().unwrap();
+        kex.server_dh(&mut exchange, &kex_ecdh_init(peer)).unwrap();
+    }
+
+    #[test]
+    fn peer_public_key_must_be_32_bytes() {
+        let (private, public) = x25519_keypair().unwrap();
+        assert!(x25519_agree(&private, &public[..31]).is_err());
+        let mut long = public.to_vec();
+        long.push(0);
+        assert!(x25519_agree(&private, &long).is_err());
+    }
+
+    /// RFC 7748 section 6.1.
+    #[test]
+    fn rfc7748_vector() {
+        let alice = PrivateKey::from_private_key(
+            &X25519,
+            &hex_literal::hex!("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a"),
+        )
+        .unwrap();
+        let bob_public =
+            hex_literal::hex!("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f");
+        let shared = x25519_agree(&alice, &bob_public).unwrap();
+        assert_eq!(
+            shared[..],
+            hex_literal::hex!("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742")
+        );
+        assert_eq!(
+            alice.compute_public_key().unwrap().as_ref(),
+            hex_literal::hex!("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a")
+        );
+    }
+
+    /// The client and server sides agree, and the exchange hash commits to the
+    /// shared secret as an mpint.
+    #[test]
+    fn client_and_server_agree() {
+        let mut client = Curve25519Kex {
+            local_secret: None,
+            shared_secret: None,
+        };
+        let mut server = Curve25519Kex {
+            local_secret: None,
+            shared_secret: None,
+        };
+        let mut client_ephemeral = Vec::new();
+        let mut init = Vec::new();
+        client.client_dh(&mut client_ephemeral, &mut init).unwrap();
+        let mut exchange = Exchange::new(b"SSH-2.0-client", b"SSH-2.0-server");
+        exchange.client_ephemeral = client_ephemeral;
+        server.server_dh(&mut exchange, &init).unwrap();
+        client
+            .compute_shared_secret(&exchange.server_ephemeral)
+            .unwrap();
+        assert_eq!(client.shared_secret_bytes(), server.shared_secret_bytes());
+        let mut buffer = CryptoVec::new();
+        let h1 = client
+            .compute_exchange_hash(b"host-key", &exchange, &mut buffer)
+            .unwrap();
+        let h2 = server
+            .compute_exchange_hash(b"host-key", &exchange, &mut buffer)
+            .unwrap();
+        assert_eq!(h1, h2);
+        assert_eq!(h1.len(), 32);
     }
 }

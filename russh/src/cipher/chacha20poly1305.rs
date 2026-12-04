@@ -15,10 +15,7 @@
 
 // http://cvsweb.openbsd.org/cgi-bin/cvsweb/src/usr.bin/ssh/PROTOCOL.chacha20poly1305?annotate=HEAD
 
-#[cfg(feature = "aws-lc-rs")]
 use aws_lc_rs::aead::chacha20_poly1305_openssh;
-#[cfg(all(not(feature = "aws-lc-rs"), feature = "ring"))]
-use ring::aead::chacha20_poly1305_openssh;
 
 use super::super::Error;
 use crate::mac::MacAlgorithm;
@@ -36,10 +33,9 @@ impl super::Cipher for SshChacha20Poly1305Cipher {
         _: &[u8],
         _: &[u8],
         _: &dyn MacAlgorithm,
-    ) -> Box<dyn super::OpeningKey + Send> {
-        Box::new(OpeningKey(chacha20_poly1305_openssh::OpeningKey::new(
-            #[allow(clippy::unwrap_used)]
-            k.try_into().unwrap(),
+    ) -> Result<Box<dyn super::OpeningKey + Send>, Error> {
+        Ok(Box::new(OpeningKey(
+            chacha20_poly1305_openssh::OpeningKey::new(k.try_into().map_err(|_| Error::Kex)?),
         )))
     }
 
@@ -49,10 +45,9 @@ impl super::Cipher for SshChacha20Poly1305Cipher {
         _: &[u8],
         _: &[u8],
         _: &dyn MacAlgorithm,
-    ) -> Box<dyn super::SealingKey + Send> {
-        Box::new(SealingKey(chacha20_poly1305_openssh::SealingKey::new(
-            #[allow(clippy::unwrap_used)]
-            k.try_into().unwrap(),
+    ) -> Result<Box<dyn super::SealingKey + Send>, Error> {
+        Ok(Box::new(SealingKey(
+            chacha20_poly1305_openssh::SealingKey::new(k.try_into().map_err(|_| Error::Kex)?),
         )))
     }
 }
@@ -66,12 +61,13 @@ impl super::OpeningKey for OpeningKey {
         &self,
         sequence_number: u32,
         encrypted_packet_length: &[u8],
-    ) -> [u8; 4] {
-        self.0.decrypt_packet_length(
+    ) -> Result<[u8; 4], Error> {
+        Ok(self.0.decrypt_packet_length(
             sequence_number,
-            #[allow(clippy::unwrap_used)]
-            encrypted_packet_length.try_into().unwrap(),
-        )
+            encrypted_packet_length
+                .try_into()
+                .map_err(|_| Error::Inconsistent)?,
+        ))
     }
 
     fn tag_len(&self) -> usize {
@@ -83,16 +79,15 @@ impl super::OpeningKey for OpeningKey {
         sequence_number: u32,
         ciphertext_and_tag: &'a mut [u8],
     ) -> Result<&'a [u8], Error> {
-        let ciphertext_len = ciphertext_and_tag.len() - self.tag_len();
+        let ciphertext_len = ciphertext_and_tag
+            .len()
+            .checked_sub(self.tag_len())
+            .ok_or(Error::DecryptionError)?;
         let (ciphertext_in_plaintext_out, tag) = ciphertext_and_tag.split_at_mut(ciphertext_len);
+        let tag = tag.try_into().map_err(|_| Error::DecryptionError)?;
 
         self.0
-            .open_in_place(
-                sequence_number,
-                ciphertext_in_plaintext_out,
-                #[allow(clippy::unwrap_used)]
-                &tag.try_into().unwrap(),
-            )
+            .open_in_place(sequence_number, ciphertext_in_plaintext_out, &tag)
             .map_err(|_| Error::DecryptionError)
     }
 }
@@ -132,12 +127,12 @@ impl super::SealingKey for SealingKey {
         sequence_number: u32,
         plaintext_in_ciphertext_out: &mut [u8],
         tag: &mut [u8],
-    ) {
+    ) -> Result<(), Error> {
         self.0.seal_in_place(
             sequence_number,
             plaintext_in_ciphertext_out,
-            #[allow(clippy::unwrap_used)]
-            tag.try_into().unwrap(),
+            tag.try_into().map_err(|_| Error::Inconsistent)?,
         );
+        Ok(())
     }
 }

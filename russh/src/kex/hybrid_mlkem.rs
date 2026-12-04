@@ -1,47 +1,45 @@
-use byteorder::{BigEndian, ByteOrder};
-use curve25519_dalek::montgomery::MontgomeryPoint;
-use log::debug;
-use ml_kem::Kem;
-use ml_kem::{
-    kem::{Decapsulate, DecapsulationKey, Encapsulate, EncapsulationKey},
-    KeyExport, MlKem768, TryKeyInit,
-};
-use sha2::Digest;
-use ssh_encoding::{Encode, Writer};
+//! `mlkem768x25519-sha256`: ML-KEM-768 combined with X25519, as specified in
+//! draft-ietf-sshm-mlkem-hybrid-kex.
+//!
+//! C_INIT is the client's ML-KEM-768 encapsulation key followed by its X25519
+//! public key; S_REPLY is the ML-KEM ciphertext followed by the server's X25519
+//! public key. The shared secret K is SHA-256(K_PQ || K_CL), encoded as a
+//! string.
 
-use super::{compute_keys, KexAlgorithm, KexAlgorithmImplementor, KexType, SharedSecret};
+use aws_lc_rs::agreement::PrivateKey as X25519PrivateKey;
+use aws_lc_rs::kem::{Ciphertext, DecapsulationKey, EncapsulationKey, ML_KEM_768};
+use byteorder::{BigEndian, ByteOrder};
+use log::debug;
+use ssh_encoding::{Encode, Writer};
+use zeroize::Zeroizing;
+
+use super::curve25519::{X25519_LEN, x25519_agree, x25519_keypair};
+use super::{
+    KexAlgorithm, KexAlgorithmImplementor, KexType, SharedSecret, Sha256, compute_keys, hash,
+};
 use crate::mac;
 use crate::session::Exchange;
-use crate::{cipher, msg, CryptoVec, Error};
+use crate::{CryptoVec, Error, cipher, msg};
 
 const MLKEM768_PUBLIC_KEY_SIZE: usize = 1184;
 const MLKEM768_CIPHERTEXT_SIZE: usize = 1088;
-const X25519_PUBLIC_KEY_SIZE: usize = 32;
-
-type MlKem768PublicKey = EncapsulationKey<MlKem768>;
-type MlKem768PrivateKey = DecapsulationKey<MlKem768>;
-type MlKem768Ciphertext = ml_kem::Ciphertext<MlKem768>;
+const MLKEM768_SHARED_SECRET_SIZE: usize = 32;
 
 pub struct MlKem768X25519KexType {}
 
 impl KexType for MlKem768X25519KexType {
     fn make(&self) -> KexAlgorithm {
-        MlKem768X25519Kex {
-            mlkem_secret: None,
-            x25519_secret: None,
-            k_pq: None,
-            k_cl: None,
-        }
-        .into()
+        MlKem768X25519Kex::default().into()
     }
 }
 
 #[doc(hidden)]
+#[derive(Default)]
 pub struct MlKem768X25519Kex {
-    mlkem_secret: Option<Box<MlKem768PrivateKey>>,
-    x25519_secret: Option<[u8; 32]>,
-    k_pq: Option<ml_kem::SharedKey>,
-    k_cl: Option<MontgomeryPoint>,
+    mlkem_secret: Option<DecapsulationKey>,
+    x25519_secret: Option<X25519PrivateKey>,
+    k_pq: Option<Zeroizing<[u8; MLKEM768_SHARED_SECRET_SIZE]>>,
+    k_cl: Option<Zeroizing<[u8; X25519_LEN]>>,
 }
 
 impl std::fmt::Debug for MlKem768X25519Kex {
@@ -50,6 +48,34 @@ impl std::fmt::Debug for MlKem768X25519Kex {
             f,
             "MlKem768X25519Kex {{ mlkem_secret: [hidden], x25519_secret: [hidden], k_pq: [hidden], k_cl: [hidden] }}",
         )
+    }
+}
+
+fn mlkem_shared_secret(
+    secret: &[u8],
+) -> Result<Zeroizing<[u8; MLKEM768_SHARED_SECRET_SIZE]>, Error> {
+    if secret.len() != MLKEM768_SHARED_SECRET_SIZE {
+        return Err(Error::Kex);
+    }
+    let mut out = Zeroizing::new([0u8; MLKEM768_SHARED_SECRET_SIZE]);
+    out.copy_from_slice(secret);
+    Ok(out)
+}
+
+impl MlKem768X25519Kex {
+    /// K = SHA-256(K_PQ || K_CL).
+    fn combined_secret(&self) -> Result<Zeroizing<[u8; 32]>, Error> {
+        let k_pq = self.k_pq.as_ref().ok_or(Error::KexInit)?;
+        let k_cl = self.k_cl.as_ref().ok_or(Error::KexInit)?;
+
+        let mut combined = Zeroizing::new([0u8; MLKEM768_SHARED_SECRET_SIZE + X25519_LEN]);
+        let (pq, cl) = combined.split_at_mut(MLKEM768_SHARED_SECRET_SIZE);
+        pq.copy_from_slice(&k_pq[..]);
+        cl.copy_from_slice(&k_cl[..]);
+
+        let mut k = Zeroizing::new([0u8; 32]);
+        k.copy_from_slice(hash::<Sha256>(&combined[..]).as_ref());
+        Ok(k)
     }
 }
 
@@ -65,48 +91,35 @@ impl KexAlgorithmImplementor for MlKem768X25519Kex {
             return Err(Error::Inconsistent);
         }
 
-        #[allow(clippy::indexing_slicing)]
-        let c_init_len = BigEndian::read_u32(&payload[1..]) as usize;
+        let c_init_len = payload
+            .get(1..5)
+            .map(BigEndian::read_u32)
+            .ok_or(Error::Inconsistent)? as usize;
 
-        if payload.len() < 5 + c_init_len {
-            return Err(Error::Inconsistent);
-        }
-
-        if c_init_len != MLKEM768_PUBLIC_KEY_SIZE + X25519_PUBLIC_KEY_SIZE {
+        if c_init_len != MLKEM768_PUBLIC_KEY_SIZE + X25519_LEN {
             return Err(Error::Kex);
         }
 
-        #[allow(clippy::indexing_slicing)]
-        let c_init = &payload[5..5 + c_init_len];
+        let c_init = payload.get(5..5 + c_init_len).ok_or(Error::Inconsistent)?;
+        let (c_pk2, c_pk1) = c_init.split_at(MLKEM768_PUBLIC_KEY_SIZE);
 
-        #[allow(clippy::indexing_slicing)]
-        let c_pk2_bytes = &c_init[..MLKEM768_PUBLIC_KEY_SIZE];
-        #[allow(clippy::indexing_slicing)]
-        let c_pk1_bytes = &c_init[MLKEM768_PUBLIC_KEY_SIZE..];
-
-        let c_pk2 = MlKem768PublicKey::new_from_slice(c_pk2_bytes).map_err(|_| Error::Kex)?;
-
-        let mut c_pk1 = MontgomeryPoint([0; 32]);
-        c_pk1.0.copy_from_slice(c_pk1_bytes);
-
-        let (s_ct2, k_pq_shared_secret) = c_pk2.encapsulate_with_rng(&mut rand::rng());
-
-        let s_secret = rand::random::<[u8; 32]>();
-        let s_pk1 = MontgomeryPoint::mul_base_clamped(s_secret);
-
-        let k_cl = c_pk1.mul_clamped(s_secret);
-        if k_cl.0 == [0u8; 32] {
-            debug!("client sent a low-order curve25519 pubkey");
+        // AWS-LC applies the FIPS 203 modulus check to the encapsulation key.
+        let c_pk2 = EncapsulationKey::new(&ML_KEM_768, c_pk2).map_err(|_| Error::Kex)?;
+        let (s_ct2, k_pq) = c_pk2.encapsulate().map_err(|_| Error::Kex)?;
+        let s_ct2 = s_ct2.as_ref();
+        if s_ct2.len() != MLKEM768_CIPHERTEXT_SIZE {
             return Err(Error::Kex);
         }
+        let k_pq = mlkem_shared_secret(k_pq.as_ref())?;
+
+        let (s_secret, s_pk1) = x25519_keypair()?;
+        let k_cl = x25519_agree(&s_secret, c_pk1)?;
 
         exchange.server_ephemeral.clear();
-        exchange
-            .server_ephemeral
-            .extend_from_slice(s_ct2.as_slice());
-        exchange.server_ephemeral.extend_from_slice(&s_pk1.0);
+        exchange.server_ephemeral.extend_from_slice(s_ct2);
+        exchange.server_ephemeral.extend_from_slice(&s_pk1);
 
-        self.k_pq = Some(k_pq_shared_secret);
+        self.k_pq = Some(k_pq);
         self.k_cl = Some(k_cl);
 
         Ok(())
@@ -117,52 +130,46 @@ impl KexAlgorithmImplementor for MlKem768X25519Kex {
         client_ephemeral: &mut Vec<u8>,
         writer: &mut impl Writer,
     ) -> Result<(), Error> {
-        let (mlkem_sk, mlkem_pk) = MlKem768::generate_keypair_from_rng(&mut rand::rng());
+        let mlkem_sk = DecapsulationKey::generate(&ML_KEM_768).map_err(|_| Error::KexInit)?;
+        let mlkem_pk = mlkem_sk
+            .encapsulation_key()
+            .and_then(|pk| pk.key_bytes())
+            .map_err(|_| Error::KexInit)?;
+        if mlkem_pk.as_ref().len() != MLKEM768_PUBLIC_KEY_SIZE {
+            return Err(Error::KexInit);
+        }
 
-        let x25519_secret = rand::random::<[u8; 32]>();
-        let x25519_pk = MontgomeryPoint::mul_base_clamped(x25519_secret);
+        let (x25519_sk, x25519_pk) = x25519_keypair()?;
 
         client_ephemeral.clear();
-        client_ephemeral.extend(&mlkem_pk.to_bytes());
-        client_ephemeral.extend(&x25519_pk.0);
+        client_ephemeral.extend_from_slice(mlkem_pk.as_ref());
+        client_ephemeral.extend_from_slice(&x25519_pk);
 
         msg::KEX_HYBRID_INIT.encode(writer)?;
-        let mut c_init = Vec::<u8>::new();
-        c_init.extend(mlkem_pk.to_bytes());
-        c_init.extend(&x25519_pk.0);
-        c_init.as_slice().encode(writer)?;
+        client_ephemeral.as_slice().encode(writer)?;
 
-        self.mlkem_secret = Some(Box::new(mlkem_sk));
-        self.x25519_secret = Some(x25519_secret);
+        self.mlkem_secret = Some(mlkem_sk);
+        self.x25519_secret = Some(x25519_sk);
 
         Ok(())
     }
 
     fn compute_shared_secret(&mut self, remote_pubkey_: &[u8]) -> Result<(), Error> {
-        if remote_pubkey_.len() != MLKEM768_CIPHERTEXT_SIZE + X25519_PUBLIC_KEY_SIZE {
+        if remote_pubkey_.len() != MLKEM768_CIPHERTEXT_SIZE + X25519_LEN {
             return Err(Error::Kex);
         }
-
-        #[allow(clippy::indexing_slicing)]
-        let s_ct2_bytes = &remote_pubkey_[..MLKEM768_CIPHERTEXT_SIZE];
-        #[allow(clippy::indexing_slicing)]
-        let s_pk1_bytes = &remote_pubkey_[MLKEM768_CIPHERTEXT_SIZE..];
-
-        let s_ct2 = MlKem768Ciphertext::try_from(s_ct2_bytes).map_err(|_| Error::KexInit)?;
+        let (s_ct2, s_pk1) = remote_pubkey_.split_at(MLKEM768_CIPHERTEXT_SIZE);
 
         let mlkem_secret = self.mlkem_secret.take().ok_or(Error::KexInit)?;
-        let k_pq_shared_secret = mlkem_secret.decapsulate(&s_ct2);
-        let mut s_pk1 = MontgomeryPoint([0; 32]);
-        s_pk1.0.copy_from_slice(s_pk1_bytes);
+        let k_pq = mlkem_secret
+            .decapsulate(Ciphertext::from(s_ct2))
+            .map_err(|_| Error::Kex)?;
+        let k_pq = mlkem_shared_secret(k_pq.as_ref())?;
 
         let x25519_secret = self.x25519_secret.take().ok_or(Error::KexInit)?;
-        let k_cl = s_pk1.mul_clamped(x25519_secret);
-        if k_cl.0 == [0u8; 32] {
-            debug!("server sent a low-order curve25519 pubkey");
-            return Err(Error::Kex);
-        }
+        let k_cl = x25519_agree(&x25519_secret, s_pk1)?;
 
-        self.k_pq = Some(k_pq_shared_secret);
+        self.k_pq = Some(k_pq);
         self.k_cl = Some(k_cl);
 
         Ok(())
@@ -173,7 +180,7 @@ impl KexAlgorithmImplementor for MlKem768X25519Kex {
         // The actual combined secret is computed during compute_keys.
         // We return the X25519 portion as that's what's directly available.
         // Users needing the full hybrid secret should use compute_keys.
-        self.k_cl.as_ref().map(|k| k.0.as_slice())
+        self.k_cl.as_ref().map(|k| k.as_slice())
     }
 
     fn compute_exchange_hash(
@@ -193,23 +200,9 @@ impl KexAlgorithmImplementor for MlKem768X25519Kex {
         exchange.client_ephemeral.encode(buffer)?;
         exchange.server_ephemeral.encode(buffer)?;
 
-        let k_pq = self.k_pq.as_ref().ok_or(Error::KexInit)?;
-        let k_cl = self.k_cl.as_ref().ok_or(Error::KexInit)?;
+        self.combined_secret()?[..].encode(buffer)?;
 
-        let mut combined = Vec::new();
-        combined.extend_from_slice(k_pq);
-        combined.extend_from_slice(&k_cl.0);
-
-        let mut hasher = sha2::Sha256::new();
-        hasher.update(&combined);
-        let k = hasher.finalize();
-
-        (*k).encode(buffer)?;
-
-        let mut hasher = sha2::Sha256::new();
-        hasher.update(&buffer);
-
-        Ok(hasher.finalize().to_vec())
+        Ok(hash::<Sha256>(buffer).as_ref().to_vec())
     }
 
     fn compute_keys(
@@ -221,20 +214,9 @@ impl KexAlgorithmImplementor for MlKem768X25519Kex {
         local_to_remote_mac: mac::Name,
         is_server: bool,
     ) -> Result<super::cipher::CipherPair, Error> {
-        let k_pq = self.k_pq.as_ref().ok_or(Error::KexInit)?;
-        let k_cl = self.k_cl.as_ref().ok_or(Error::KexInit)?;
+        let shared_secret = SharedSecret::from_string(&self.combined_secret()?[..])?;
 
-        let mut combined = Vec::new();
-        combined.extend_from_slice(k_pq);
-        combined.extend_from_slice(&k_cl.0);
-
-        let mut hasher = sha2::Sha256::new();
-        hasher.update(&combined);
-        let k = hasher.finalize();
-
-        let shared_secret = SharedSecret::from_string(&k)?;
-
-        compute_keys::<sha2::Sha256>(
+        compute_keys::<Sha256>(
             Some(&shared_secret),
             session_id,
             exchange_hash,
@@ -247,193 +229,4 @@ impl KexAlgorithmImplementor for MlKem768X25519Kex {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use ssh_encoding::Encode;
-
-    #[test]
-    fn test_mlkem768x25519_key_exchange() {
-        let mut client_kex = MlKem768X25519Kex {
-            mlkem_secret: None,
-            x25519_secret: None,
-            k_pq: None,
-            k_cl: None,
-        };
-
-        let mut server_kex = MlKem768X25519Kex {
-            mlkem_secret: None,
-            x25519_secret: None,
-            k_pq: None,
-            k_cl: None,
-        };
-
-        let mut client_ephemeral = Vec::new();
-        let mut client_init_msg = Vec::new();
-
-        client_kex
-            .client_dh(&mut client_ephemeral, &mut client_init_msg)
-            .unwrap();
-
-        assert_eq!(
-            client_ephemeral.len(),
-            MLKEM768_PUBLIC_KEY_SIZE + X25519_PUBLIC_KEY_SIZE
-        );
-        assert!(client_kex.mlkem_secret.is_some());
-        assert!(client_kex.x25519_secret.is_some());
-
-        let mut exchange = Exchange::default();
-        server_kex
-            .server_dh(&mut exchange, &client_init_msg)
-            .unwrap();
-
-        assert_eq!(
-            exchange.server_ephemeral.len(),
-            MLKEM768_CIPHERTEXT_SIZE + X25519_PUBLIC_KEY_SIZE
-        );
-        assert!(server_kex.k_pq.is_some());
-        assert!(server_kex.k_cl.is_some());
-
-        client_kex
-            .compute_shared_secret(&exchange.server_ephemeral)
-            .unwrap();
-
-        assert!(client_kex.k_pq.is_some());
-        assert!(client_kex.k_cl.is_some());
-
-        let client_k_pq = client_kex.k_pq.unwrap();
-        let server_k_pq = server_kex.k_pq.unwrap();
-        assert_eq!(
-            client_k_pq, server_k_pq,
-            "ML-KEM shared secrets should match"
-        );
-
-        let client_k_cl = client_kex.k_cl.unwrap();
-        let server_k_cl = server_kex.k_cl.unwrap();
-        assert_eq!(
-            client_k_cl.0, server_k_cl.0,
-            "X25519 shared secrets should match"
-        );
-    }
-
-    #[test]
-    fn test_mlkem768x25519_exchange_hash() {
-        let mut client_kex = MlKem768X25519Kex {
-            mlkem_secret: None,
-            x25519_secret: None,
-            k_pq: None,
-            k_cl: None,
-        };
-
-        let mut server_kex = MlKem768X25519Kex {
-            mlkem_secret: None,
-            x25519_secret: None,
-            k_pq: None,
-            k_cl: None,
-        };
-
-        let mut client_ephemeral = Vec::new();
-        let mut client_init_msg = Vec::new();
-        client_kex
-            .client_dh(&mut client_ephemeral, &mut client_init_msg)
-            .unwrap();
-
-        let mut exchange = Exchange {
-            client_id: b"SSH-2.0-Test_Client".to_vec(),
-            server_id: b"SSH-2.0-Test_Server".to_vec(),
-            client_kex_init: bytes::Bytes::from_static(b"client_kex_init"),
-            server_kex_init: bytes::Bytes::from_static(b"server_kex_init"),
-            client_ephemeral: client_ephemeral.clone(),
-            server_ephemeral: Vec::new(),
-            gex: None,
-        };
-
-        server_kex
-            .server_dh(&mut exchange, &client_init_msg)
-            .unwrap();
-        client_kex
-            .compute_shared_secret(&exchange.server_ephemeral)
-            .unwrap();
-
-        let key = b"test_host_key";
-        let mut buffer = CryptoVec::new();
-
-        let client_hash = client_kex
-            .compute_exchange_hash(key, &exchange, &mut buffer)
-            .unwrap();
-
-        let server_hash = server_kex
-            .compute_exchange_hash(key, &exchange, &mut buffer)
-            .unwrap();
-
-        assert_eq!(
-            client_hash, server_hash,
-            "Exchange hashes should match between client and server"
-        );
-        assert_eq!(client_hash.len(), 32, "SHA-256 hash should be 32 bytes");
-    }
-
-    #[test]
-    fn test_mlkem768x25519_invalid_ciphertext_length() {
-        let mut client_kex = MlKem768X25519Kex {
-            mlkem_secret: None,
-            x25519_secret: None,
-            k_pq: None,
-            k_cl: None,
-        };
-
-        let mut client_ephemeral = Vec::new();
-        let mut client_init_msg = Vec::new();
-        client_kex
-            .client_dh(&mut client_ephemeral, &mut client_init_msg)
-            .unwrap();
-
-        let invalid_reply = vec![0u8; 100];
-        let result = client_kex.compute_shared_secret(&invalid_reply);
-
-        assert!(result.is_err(), "Should reject invalid ciphertext length");
-    }
-
-    #[test]
-    fn test_mlkem768x25519_invalid_init_length() {
-        let mut server_kex = MlKem768X25519Kex {
-            mlkem_secret: None,
-            x25519_secret: None,
-            k_pq: None,
-            k_cl: None,
-        };
-
-        let mut invalid_init = Vec::new();
-        msg::KEX_HYBRID_INIT.encode(&mut invalid_init).unwrap();
-        let invalid_data = vec![0u8; 100];
-        invalid_data.encode(&mut invalid_init).unwrap();
-
-        let mut exchange = Exchange::default();
-        let result = server_kex.server_dh(&mut exchange, &invalid_init);
-
-        assert!(result.is_err(), "Should reject invalid C_INIT length");
-    }
-
-    #[test]
-    fn test_mlkem768x25519_message_format() {
-        let mut client_kex = MlKem768X25519Kex {
-            mlkem_secret: None,
-            x25519_secret: None,
-            k_pq: None,
-            k_cl: None,
-        };
-
-        let mut client_ephemeral = Vec::new();
-        let mut client_init_msg = Vec::new();
-        client_kex
-            .client_dh(&mut client_ephemeral, &mut client_init_msg)
-            .unwrap();
-
-        assert!(client_init_msg.len() > 5, "Message should include header");
-
-        assert_eq!(
-            client_init_msg[0],
-            msg::KEX_HYBRID_INIT,
-            "First byte should be KEX_HYBRID_INIT"
-        );
-    }
-}
+mod tests;

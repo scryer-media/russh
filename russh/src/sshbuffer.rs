@@ -172,7 +172,7 @@ fn test_write_packet_matches_clear_cipher_write_output() {
 
     let mut expected = SSHBuffer::new();
     let mut clear = cipher::clear::Key {};
-    clear.write(&payload, &mut expected);
+    clear.write(&payload, &mut expected).unwrap();
 
     let mut writer = PacketWriter::clear();
     writer
@@ -185,6 +185,41 @@ fn test_write_packet_matches_clear_cipher_write_output() {
     assert_eq!(writer.buffer().buffer, expected.buffer);
     assert_eq!(writer.buffer().bytes, payload.len());
     assert_eq!(writer.buffer().seqn, Wrapping(1));
+}
+
+#[test]
+fn installing_a_cipher_starts_a_new_write_key_epoch() {
+    let mut writer = PacketWriter::clear();
+    writer.packet_raw(b"initial key exchange").unwrap();
+    assert_ne!(writer.buffer().bytes, 0);
+
+    writer.set_cipher(Box::new(cipher::clear::Key {}));
+
+    assert_eq!(writer.buffer().bytes, 0);
+    writer.packet_raw(b"encrypted epoch").unwrap();
+    assert_eq!(writer.buffer().bytes, b"encrypted epoch".len());
+}
+
+// `tokio::test` is resolved even in non-test builds, and the WASM target's
+// tokio has no `macros` feature; `#[cfg(test)]` drops the item first.
+#[cfg(test)]
+#[tokio::test]
+async fn automatic_rekey_read_counter_tracks_payload_bytes() {
+    let payload = b"inbound rekey accounting";
+    let mut writer = PacketWriter::clear();
+    writer.packet_raw(payload).unwrap();
+    let encoded = writer.buffer().buffer.clone();
+    let (mut reader, mut sender) = tokio::io::duplex(encoded.len());
+    sender.write_all(&encoded).await.unwrap();
+    drop(sender);
+
+    let mut buffer = SSHBuffer::new();
+    let mut opening_key = cipher::clear::Key {};
+    cipher::read(&mut reader, &mut buffer, &mut opening_key)
+        .await
+        .unwrap();
+
+    assert_eq!(buffer.bytes, payload.len());
 }
 
 #[test]
@@ -224,7 +259,7 @@ fn test_write_packet_compressed_matches_clear_cipher_output() {
     let mut compress = zlib_compress();
     let mut compressed = Vec::new();
     let packet = compress.compress(&payload, &mut compressed).unwrap();
-    clear.write(packet, &mut expected);
+    clear.write(packet, &mut expected).unwrap();
 
     let mut writer = PacketWriter::new(Box::new(cipher::clear::Key {}), zlib_compress());
     writer
@@ -290,7 +325,7 @@ fn packet_bytes_compressed_matches_packet_output() {
 pub struct SSHBuffer {
     pub buffer: Vec<u8>,
     pub len: usize,   // next packet length.
-    pub bytes: usize, // total bytes written since the last rekey
+    pub bytes: usize, // total payload bytes read/written since the last rekey
     // Sequence numbers are on 32 bits and wrap.
     // https://tools.ietf.org/html/rfc4253#section-6.4
     pub seqn: Wrapping<u32>,
@@ -432,9 +467,13 @@ impl PacketWriter {
                     debug!("> msg type {message_type:?}, len {payload_len}");
                 }
 
-                self.cipher
-                    .finish_packet(offset, payload_len, &mut self.write_buffer);
-                Ok(())
+                let finished =
+                    self.cipher
+                        .finish_packet(offset, payload_len, &mut self.write_buffer);
+                if finished.is_err() {
+                    self.write_buffer.buffer.truncate(offset);
+                }
+                finished
             }
             Err(err) => {
                 self.write_buffer.buffer.truncate(offset);
@@ -458,9 +497,13 @@ impl PacketWriter {
                     return Ok(());
                 }
 
-                self.cipher
-                    .finish_packet(offset, payload_len, &mut self.write_buffer);
-                Ok(())
+                let finished =
+                    self.cipher
+                        .finish_packet(offset, payload_len, &mut self.write_buffer);
+                if finished.is_err() {
+                    self.write_buffer.buffer.truncate(offset);
+                }
+                finished
             }
             Err(err) => {
                 self.write_buffer.buffer.truncate(offset);
@@ -473,7 +516,7 @@ impl PacketWriter {
         if let Some(message_type) = buf.first() {
             debug!("> msg type {message_type:?}, len {}", buf.len());
             if matches!(&self.compress, Compress::None) {
-                self.cipher.write(buf, &mut self.write_buffer);
+                self.cipher.write(buf, &mut self.write_buffer)?;
             } else {
                 self.write_compressed_payload_into_output(buf)?;
             }
@@ -551,12 +594,21 @@ impl PacketWriter {
         &mut self.write_buffer
     }
 
+    /// Payload bytes written since the current cipher was installed.
+    pub fn bytes_written(&self) -> usize {
+        self.write_buffer.bytes
+    }
+
     pub fn compress(&mut self) -> &mut Compress {
         &mut self.compress
     }
 
     pub fn set_cipher(&mut self, cipher: Box<dyn SealingKey + Send>) {
         self.cipher = cipher;
+        // Every cipher installation starts a new key epoch. In particular,
+        // discard the cleartext KEX packets counted before the initial keys
+        // were installed as well as the previous encrypted epoch on rekey.
+        self.write_buffer.bytes = 0;
     }
 
     pub fn reset_seqn(&mut self) {

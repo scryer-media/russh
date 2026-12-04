@@ -15,22 +15,16 @@
 //! This module exports cipher names for use with [Preferred].
 use std::collections::HashMap;
 use std::convert::TryFrom;
-use std::marker::PhantomData;
 use std::sync::LazyLock;
 
 use delegate::delegate;
-use digest::typenum::{U20, U32, U64};
-use hmac::Hmac;
-use sha1::Sha1;
-use sha2::{Sha256, Sha512};
+use aws_lc_rs::hmac;
 use ssh_encoding::Encode;
 
-use self::crypto::CryptoMacAlgorithm;
-use self::crypto_etm::CryptoEtmMacAlgorithm;
+use self::crypto::HmacAlgorithm;
 use self::none::NoMacAlgorithm;
 
 mod crypto;
-mod crypto_etm;
 mod none;
 
 pub(crate) trait MacAlgorithm {
@@ -85,18 +79,30 @@ pub const HMAC_SHA256_ETM: Name = Name("hmac-sha2-256-etm@openssh.com");
 pub const HMAC_SHA512_ETM: Name = Name("hmac-sha2-512-etm@openssh.com");
 
 pub(crate) static _NONE: NoMacAlgorithm = NoMacAlgorithm {};
-pub(crate) static _HMAC_SHA1: CryptoMacAlgorithm<Hmac<Sha1>, U20> =
-    CryptoMacAlgorithm(PhantomData, PhantomData);
-pub(crate) static _HMAC_SHA256: CryptoMacAlgorithm<Hmac<Sha256>, U32> =
-    CryptoMacAlgorithm(PhantomData, PhantomData);
-pub(crate) static _HMAC_SHA512: CryptoMacAlgorithm<Hmac<Sha512>, U64> =
-    CryptoMacAlgorithm(PhantomData, PhantomData);
-pub(crate) static _HMAC_SHA1_ETM: CryptoEtmMacAlgorithm<Hmac<Sha1>, U20> =
-    CryptoEtmMacAlgorithm(PhantomData, PhantomData);
-pub(crate) static _HMAC_SHA256_ETM: CryptoEtmMacAlgorithm<Hmac<Sha256>, U32> =
-    CryptoEtmMacAlgorithm(PhantomData, PhantomData);
-pub(crate) static _HMAC_SHA512_ETM: CryptoEtmMacAlgorithm<Hmac<Sha512>, U64> =
-    CryptoEtmMacAlgorithm(PhantomData, PhantomData);
+pub(crate) static _HMAC_SHA1: HmacAlgorithm = HmacAlgorithm {
+    algorithm: hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY,
+    etm: false,
+};
+pub(crate) static _HMAC_SHA256: HmacAlgorithm = HmacAlgorithm {
+    algorithm: hmac::HMAC_SHA256,
+    etm: false,
+};
+pub(crate) static _HMAC_SHA512: HmacAlgorithm = HmacAlgorithm {
+    algorithm: hmac::HMAC_SHA512,
+    etm: false,
+};
+pub(crate) static _HMAC_SHA1_ETM: HmacAlgorithm = HmacAlgorithm {
+    algorithm: hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY,
+    etm: true,
+};
+pub(crate) static _HMAC_SHA256_ETM: HmacAlgorithm = HmacAlgorithm {
+    algorithm: hmac::HMAC_SHA256,
+    etm: true,
+};
+pub(crate) static _HMAC_SHA512_ETM: HmacAlgorithm = HmacAlgorithm {
+    algorithm: hmac::HMAC_SHA512,
+    etm: true,
+};
 
 pub const ALL_MAC_ALGORITHMS: &[&Name] = &[
     &NONE,

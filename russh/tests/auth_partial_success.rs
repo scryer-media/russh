@@ -2,9 +2,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use russh::keys::ssh_key;
 use russh::keys::ssh_key::certificate::{Builder, CertType};
-use russh::keys::{PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
+use russh::keys::{PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCertificate, ssh_key};
 use russh::{MethodKind, MethodSet, client, server};
 
 struct AcceptServerKey;
@@ -44,7 +43,7 @@ impl server::Handler for PartialSuccessServer {
     async fn auth_publickey_offered(
         &mut self,
         _user: &str,
-        _public_key: &ssh_key::PublicKey,
+        _public_key: server::PublicKeyOffer<'_>,
     ) -> Result<server::Auth, Self::Error> {
         Ok(server::Auth::Accept)
     }
@@ -52,7 +51,7 @@ impl server::Handler for PartialSuccessServer {
     async fn auth_publickey(
         &mut self,
         _user: &str,
-        _public_key: &ssh_key::PublicKey,
+        _public_key: server::VerifiedPublicKey<'_>,
     ) -> Result<server::Auth, Self::Error> {
         Ok(partial_success_reject())
     }

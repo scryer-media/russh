@@ -34,8 +34,8 @@ impl super::Cipher for Clear {
         _: &[u8],
         _: &[u8],
         _: &dyn MacAlgorithm,
-    ) -> Box<dyn super::OpeningKey + Send> {
-        Box::new(Key {})
+    ) -> Result<Box<dyn super::OpeningKey + Send>, Error> {
+        Ok(Box::new(Key {}))
     }
 
     fn make_sealing_key(
@@ -44,16 +44,14 @@ impl super::Cipher for Clear {
         _: &[u8],
         _: &[u8],
         _: &dyn MacAlgorithm,
-    ) -> Box<dyn super::SealingKey + Send> {
-        Box::new(Key {})
+    ) -> Result<Box<dyn super::SealingKey + Send>, Error> {
+        Ok(Box::new(Key {}))
     }
 }
 
 impl super::OpeningKey for Key {
-    fn decrypt_packet_length(&self, _seqn: u32, packet_length: &[u8]) -> [u8; 4] {
-        // Fine because of self.packet_length_to_read_for_block_length()
-        #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
-        packet_length.try_into().unwrap()
+    fn decrypt_packet_length(&self, _seqn: u32, packet_length: &[u8]) -> Result<[u8; 4], Error> {
+        packet_length.try_into().map_err(|_| Error::Inconsistent)
     }
 
     fn tag_len(&self) -> usize {
@@ -96,7 +94,13 @@ impl super::SealingKey for Key {
         0
     }
 
-    fn seal(&mut self, _seqn: u32, _plaintext_in_ciphertext_out: &mut [u8], tag_out: &mut [u8]) {
+    fn seal(
+        &mut self,
+        _seqn: u32,
+        _plaintext_in_ciphertext_out: &mut [u8],
+        tag_out: &mut [u8],
+    ) -> Result<(), Error> {
         debug_assert_eq!(tag_out.len(), self.tag_len());
+        Ok(())
     }
 }
