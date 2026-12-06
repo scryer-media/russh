@@ -151,6 +151,12 @@ mod private_key_with_hash_alg {
         }
     }
 
+    impl From<Arc<crate::keys::PrivateKey>> for PrivateKeyWithHashAlg {
+        fn from(key: Arc<crate::keys::PrivateKey>) -> Self {
+            Self::new(key, None)
+        }
+    }
+
     impl Deref for PrivateKeyWithHashAlg {
         type Target = crate::keys::PrivateKey;
 
@@ -163,6 +169,7 @@ mod private_key_with_hash_alg {
 pub use private_key_with_hash_alg::PrivateKeyWithHashAlg;
 
 pub const ALL_KEY_TYPES: &[Algorithm] = &[
+    #[cfg(feature = "dsa")]
     Algorithm::Dsa,
     #[cfg(feature = "ecdsa")]
     Algorithm::Ecdsa {
@@ -196,6 +203,14 @@ pub const ALL_KEY_TYPES: &[Algorithm] = &[
 
 #[cfg(test)]
 mod test {
+    #[test]
+    fn all_key_types_lists_dsa_only_with_feature() {
+        assert_eq!(
+            super::ALL_KEY_TYPES.contains(&ssh_key::Algorithm::Dsa),
+            cfg!(feature = "dsa")
+        );
+    }
+
     fn s(v: &mut Vec<u8>, b: &[u8]) {
         v.extend((b.len() as u32).to_be_bytes());
         v.extend(b);

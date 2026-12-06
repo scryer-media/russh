@@ -15,6 +15,11 @@ use {crate::Cipher, bcrypt_pbkdf::bcrypt_pbkdf, rand_core::TryCryptoRng, zeroize
 #[cfg(feature = "encryption")]
 const DEFAULT_BCRYPT_ROUNDS: u32 = 16;
 
+/// Maximum number of rounds for bcrypt-pbkdf. Matches OpenSSH's `MAX_KDF_ROUNDS`.
+// https://github.com/openssh/openssh-portable/commit/f938c78d490cb7556aa8ca1625e9b9bd1f963ed3
+#[cfg(feature = "alloc")]
+const MAX_BCRYPT_ROUNDS: u32 = 1 << 20;
+
 /// Default salt size. Matches OpenSSH.
 #[cfg(feature = "encryption")]
 const DEFAULT_SALT_SIZE: usize = 16;
@@ -82,6 +87,7 @@ impl Kdf {
         match self {
             Kdf::None => Err(Error::Decrypted),
             Kdf::Bcrypt { salt, rounds } => {
+                validate_bcrypt_rounds(*rounds)?;
                 bcrypt_pbkdf(password, salt, *rounds, output).map_err(|_| Error::Crypto)?;
                 Ok(())
             }
@@ -159,10 +165,10 @@ impl Decode for Kdf {
 
                 #[cfg(feature = "alloc")]
                 reader.read_prefixed(|reader| {
-                    Ok(Self::Bcrypt {
-                        salt: Vec::decode(reader)?,
-                        rounds: u32::decode(reader)?,
-                    })
+                    let salt = Vec::decode(reader)?;
+                    let rounds = u32::decode(reader)?;
+                    validate_bcrypt_rounds(rounds)?;
+                    Ok(Self::Bcrypt { salt, rounds })
                 })
             }
         }
@@ -174,13 +180,18 @@ impl Encode for Kdf {
         let kdfopts_prefixed_len = match self {
             Self::None => 4,
             #[cfg(feature = "alloc")]
-            Self::Bcrypt { salt, .. } => [12, salt.len()].checked_sum()?,
+            Self::Bcrypt { salt, rounds } => {
+                validate_bcrypt_rounds(*rounds).map_err(|_| encoding::Error::Overflow)?;
+                [12, salt.len()].checked_sum()?
+            }
         };
 
         [self.algorithm().encoded_len()?, kdfopts_prefixed_len].checked_sum()
     }
 
     fn encode(&self, writer: &mut impl Writer) -> encoding::Result<()> {
+        // Validate before writing any part of the KDF.
+        self.encoded_len()?;
         self.algorithm().encode(writer)?;
 
         match self {
@@ -194,5 +205,41 @@ impl Encode for Kdf {
         }
 
         Ok(())
+    }
+}
+
+/// Check the bcrypt round count before encoding, decoding, or key derivation.
+#[cfg(feature = "alloc")]
+fn validate_bcrypt_rounds(rounds: u32) -> Result<()> {
+    if !(1..=MAX_BCRYPT_ROUNDS).contains(&rounds) {
+        return Err(Error::Crypto);
+    }
+    Ok(())
+}
+
+#[cfg(all(test, feature = "alloc"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bcrypt_work_factor_bounds() {
+        for (rounds, valid) in [
+            (0, false),
+            (1, true),
+            (MAX_BCRYPT_ROUNDS, true),
+            (MAX_BCRYPT_ROUNDS + 1, false),
+        ] {
+            let kdf = Kdf::Bcrypt {
+                salt: b"salt".to_vec(),
+                rounds,
+            };
+            let mut out = Vec::new();
+            assert_eq!(kdf.encode(&mut out).is_ok(), valid);
+            if valid {
+                assert_eq!(Kdf::decode(&mut out.as_slice()), Ok(kdf));
+            } else {
+                assert!(out.is_empty());
+            }
+        }
     }
 }
