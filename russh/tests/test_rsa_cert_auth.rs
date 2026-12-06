@@ -75,6 +75,9 @@ async fn rsa_certificate_authenticates_with_every_hash() {
             )
             .await
             .unwrap();
-        assert!(result.success(), "hash {hash:?}: {result:?}");
+        assert!(
+            result.success(),
+            "certificate authentication failed for {hash:?}"
+        );
     }
 }
