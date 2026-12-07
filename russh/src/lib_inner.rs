@@ -530,6 +530,16 @@ impl ChannelParams {
     }
 }
 
+/// A session takes no more application output while this much of its
+/// earlier output is still waiting for the transport.
+pub(crate) const WRITE_BACKLOG_HOLDS_OUTPUT: usize = 256 * 1024;
+
+/// A session keeps reading its peer while its own output waits for the
+/// transport, so that two peers with output for each other cannot stop one
+/// another. Answers to what it reads join that output; past this much waiting
+/// it stops reading until the transport takes some.
+pub(crate) const WRITE_BACKLOG_HOLDS_READING: usize = 1024 * 1024;
+
 pub(crate) async fn flush_or_timeout<W: AsyncWrite + Unpin>(
     writer: &mut sshbuffer::PacketWriter,
     stream: &mut W,

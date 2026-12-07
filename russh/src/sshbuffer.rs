@@ -397,6 +397,8 @@ pub(crate) struct PacketWriter {
     compress: Compress,
     packet_buffer: Vec<u8>,
     write_buffer: SSHBuffer,
+    /// How much of the front of `write_buffer` the transport has taken.
+    written: usize,
 }
 
 impl Debug for PacketWriter {
@@ -420,6 +422,7 @@ impl PacketWriter {
             compress,
             packet_buffer: Vec::new(),
             write_buffer: SSHBuffer::new(),
+            written: 0,
         }
     }
 
@@ -615,12 +618,35 @@ impl PacketWriter {
         self.write_buffer.seqn = Wrapping(0);
     }
 
+    /// Bytes queued for the transport and not yet written to it.
+    pub(crate) fn unwritten_len(&self) -> usize {
+        self.write_buffer.buffer.len().saturating_sub(self.written)
+    }
+
+    /// Whether any byte is queued for the transport.
+    pub(crate) fn has_queued(&self) -> bool {
+        !self.write_buffer.buffer.is_empty()
+    }
+
+    /// Writes the queued bytes to `w`. Dropping the future keeps what was
+    /// written so far, so a later call carries on from there and no byte is
+    /// written twice.
     pub async fn flush_into<W: AsyncWrite + Unpin>(&mut self, w: &mut W) -> std::io::Result<()> {
-        if !self.write_buffer.buffer.is_empty() {
-            w.write_all(&self.write_buffer.buffer).await?;
-            w.flush().await?;
-            self.write_buffer.buffer.clear();
+        if self.write_buffer.buffer.is_empty() {
+            return Ok(());
         }
+        while let Some(rest) = self.write_buffer.buffer.get(self.written..)
+            && !rest.is_empty()
+        {
+            let count = w.write(rest).await?;
+            if count == 0 {
+                return Err(std::io::ErrorKind::WriteZero.into());
+            }
+            self.written += count;
+        }
+        w.flush().await?;
+        self.write_buffer.buffer.clear();
+        self.written = 0;
         Ok(())
     }
 }

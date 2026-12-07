@@ -318,33 +318,44 @@ impl Encrypted {
         }
     }
 
-    pub fn adjust_window_size(
+    /// Counts received data against the window the peer was given.
+    pub(crate) fn take_window(&mut self, channel: ChannelId, len: usize) {
+        if let Some(channel) = self.channels.get_mut(&channel) {
+            // Ignore extra data.
+            // https://tools.ietf.org/html/rfc4254#section-5.2
+            if len as u32 <= channel.sender_window_size {
+                channel.sender_window_size -= len as u32;
+            }
+        }
+    }
+
+    /// Gives the peer its window back, less the `held` bytes that have
+    /// arrived and are still waiting for the channel's reader. The window
+    /// and what is held never add up to more than `target`, so a reader
+    /// that stops reading stops its peer sending.
+    pub(crate) fn refill_window(
         &mut self,
         channel: ChannelId,
-        data: &[u8],
+        held: u32,
         target: u32,
     ) -> Result<bool, crate::Error> {
         if let Some(channel) = self.channels.get_mut(&channel) {
             trace!(
-                "adjust_window_size, channel = {}, size = {},",
+                "refill_window, channel = {}, size = {},",
                 channel.sender_channel, target
             );
-            // Ignore extra data.
-            // https://tools.ietf.org/html/rfc4254#section-5.2
-            if data.len() as u32 <= channel.sender_window_size {
-                channel.sender_window_size -= data.len() as u32;
-            }
-            if channel.sender_window_size < target / 2 {
+            let outstanding = channel.sender_window_size.saturating_add(held);
+            if outstanding < target / 2 {
                 debug!(
-                    "sender_window_size {:?}, target {:?}",
-                    channel.sender_window_size, target
+                    "sender_window_size {:?}, held {:?}, target {:?}",
+                    channel.sender_window_size, held, target
                 );
                 push_packet!(self.write, {
                     self.write.push(msg::CHANNEL_WINDOW_ADJUST);
                     channel.recipient_channel.encode(&mut self.write)?;
-                    (target - channel.sender_window_size).encode(&mut self.write)?;
+                    (target - outstanding).encode(&mut self.write)?;
                 });
-                channel.sender_window_size = target;
+                channel.sender_window_size = target - held;
                 return Ok(true);
             }
         }

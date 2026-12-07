@@ -27,6 +27,7 @@ pub struct Session {
     pub(crate) pending_reads: Vec<Vec<u8>>,
     pub(crate) pending_len: u32,
     pub(crate) channels: HashMap<ChannelId, ChannelRef>,
+    pub(crate) deliveries: crate::channels::Deliveries,
     pub(crate) open_global_requests: VecDeque<GlobalRequestResponse>,
     pub(crate) kex: SessionKexState<ServerKex>,
 }
@@ -629,8 +630,46 @@ impl Session {
         Ok(())
     }
 
-    pub(crate) async fn run<H, R>(
-        mut self,
+    pub(crate) async fn run<H, R>(mut self, stream: SshRead<R>, handler: H) -> Result<(), H::Error>
+    where
+        H: Handler + Send + 'static,
+        R: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let result = self.run_inner(stream, handler).await;
+        self.deliveries.finish_in_background();
+        result
+    }
+
+    /// Hands `msg` to the channel's reader, or holds it until the reader has
+    /// room. Does not wait for a slow reader.
+    pub(crate) async fn deliver(&mut self, channel: ChannelId, msg: ChannelMsg) {
+        if let Some(chan) = self.channels.get(&channel) {
+            self.deliveries.deliver(channel, chan, msg).await;
+        }
+    }
+
+    /// Gives the client back the window for data the channel's reader has
+    /// been handed.
+    pub(crate) fn refill_window<H: Handler>(
+        &mut self,
+        channel: ChannelId,
+        handler: &mut H,
+    ) -> Result<(), H::Error> {
+        let held = self.deliveries.held_bytes(channel);
+        let target = self.target_window_size;
+        if let Some(ref mut enc) = self.common.encrypted
+            && enc.refill_window(channel, held, target)?
+        {
+            let window = handler.adjust_window(channel, self.target_window_size);
+            if window > 0 {
+                self.target_window_size = window
+            }
+        }
+        Ok(())
+    }
+
+    async fn run_inner<H, R>(
+        &mut self,
         mut stream: SshRead<R>,
         mut handler: H,
     ) -> Result<(), H::Error>
@@ -678,7 +717,10 @@ impl Session {
             // Leave application messages in the bounded receiver once a peer's
             // channel window is exhausted. Network reads remain active so a
             // window adjustment can release the queued data.
-            if !self.kex.active() && !self.common.has_any_pending_data() {
+            if !self.kex.active()
+                && !self.common.has_any_pending_data()
+                && self.common.packet_writer.unwritten_len() < crate::WRITE_BACKLOG_HOLDS_OUTPUT
+            {
                 let mut drained = 0;
                 while drained < MAX_MESSAGES_PER_BATCH {
                     // Only Empty/Disconnected end the drain; both mean "nothing
@@ -692,18 +734,15 @@ impl Session {
                     };
                     self.dispatch_msg(msg)?;
                     drained += 1;
-                    if self.common.has_any_pending_data() {
+                    if self.common.has_any_pending_data()
+                        || self.common.packet_writer.unwritten_len()
+                            >= crate::WRITE_BACKLOG_HOLDS_OUTPUT
+                    {
                         break;
                     }
                 }
                 if drained > 0 {
                     self.flush()?;
-                    crate::flush_or_timeout(
-                        &mut self.common.packet_writer,
-                        &mut stream_write,
-                        inactivity_timer.as_mut(),
-                    )
-                    .await?;
                 }
                 // A drained Disconnect sets this; don't block in `select!` after.
                 if self.common.disconnected {
@@ -714,8 +753,21 @@ impl Session {
             let rekey_timer = future_or_pending(self.rekey_time_remaining(), tokio::time::sleep);
             pin!(rekey_timer);
 
+            // Output waits in the packet writer and is written by an arm of
+            // this `select!`, beside the read. A session that stopped reading
+            // to finish a write would stop a peer doing the same.
+            let unwritten = self.common.packet_writer.unwritten_len();
+            let can_take_output = unwritten < crate::WRITE_BACKLOG_HOLDS_OUTPUT;
+
             tokio::select! {
-                r = &mut reading => {
+                r = self.common.packet_writer.flush_into(&mut stream_write), if self.common.packet_writer.has_queued() => {
+                    r.map_err(crate::Error::from)?;
+                }
+                (channel, room) = self.deliveries.ready(), if !self.deliveries.is_empty() => {
+                    self.deliveries.hand_over(channel, room);
+                    self.refill_window(channel, &mut handler)?;
+                }
+                r = &mut reading, if unwritten < crate::WRITE_BACKLOG_HOLDS_READING => {
                     let (stream_read, mut buffer, mut opening_cipher) = match r {
                         Ok((_, stream_read, buffer, opening_cipher)) => (stream_read, buffer, opening_cipher),
                         Err(e) => return Err(e.into())
@@ -740,7 +792,7 @@ impl Session {
                             std::mem::swap(&mut opening_cipher, &mut self.common.remote_to_local);
 
                             let kex_was_active = self.kex.active();
-                            match reply(&mut self, &mut handler, &mut pkt).await {
+                            match reply(self, &mut handler, &mut pkt).await {
                                 Ok(_) => {},
                                 Err(e) => return Err(e),
                             }
@@ -788,7 +840,7 @@ impl Session {
                         }
                     }
                 }
-                msg = self.receiver.recv(), if !self.kex.active() && !self.common.has_any_pending_data() => {
+                msg = self.receiver.recv(), if can_take_output && !self.kex.active() && !self.common.has_any_pending_data() => {
                     // Channel open replies must be dispatched before any
                     // channel traffic queued after them: `msg` may be data for
                     // a channel whose confirmation is still sitting in the
@@ -807,13 +859,6 @@ impl Session {
                 }
             }
             self.flush()?;
-
-            crate::flush_or_timeout(
-                &mut self.common.packet_writer,
-                &mut stream_write,
-                inactivity_timer.as_mut(),
-            )
-            .await?;
 
             if self.common.received_data {
                 // Reset the number of failed keepalive attempts. We don't
@@ -841,7 +886,18 @@ impl Session {
             }
         }
         debug!("disconnected");
-        // Shutdown
+        // Shutdown. What the last pass queued goes out first, a disconnect
+        // message included; a client that ended the session itself may
+        // already be gone.
+        let flushed = crate::flush_or_timeout(
+            &mut self.common.packet_writer,
+            &mut stream_write,
+            inactivity_timer.as_mut(),
+        )
+        .await;
+        if self.common.disconnected {
+            flushed?;
+        }
         map_err!(stream_write.shutdown().await)?;
         loop {
             if let Some((stream_read, buffer, opening_cipher)) = is_reading.take() {
@@ -1670,6 +1726,7 @@ mod tests {
             pending_reads: Vec::new(),
             pending_len: 0,
             channels: HashMap::new(),
+            deliveries: Default::default(),
             open_global_requests: VecDeque::new(),
             kex: SessionKexState::Idle,
         }
