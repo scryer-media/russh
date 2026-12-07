@@ -13,6 +13,9 @@ mod channel_ref;
 pub use channel_ref::ChannelRef;
 
 mod channel_stream;
+
+mod deliveries;
+pub(crate) use deliveries::Deliveries;
 pub use channel_stream::ChannelStream;
 
 #[derive(Debug)]
