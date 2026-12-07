@@ -26,6 +26,15 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
+
+      - name: Find the fork release used as the API baseline
+        id: baseline
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          tag=$(git describe --tags --first-parent --abbrev=0 --match 'v*-scryer.*' "$BASE_SHA")
+          echo "rev=refs/tags/$tag" >> "$GITHUB_OUTPUT"
 
       - name: Build (no features enabled)
         run: cargo --locked build --verbose
@@ -34,3 +43,4 @@ jobs:
         uses: obi1kenobi/cargo-semver-checks-action@v2.9
         with:
           package: russh
+          baseline-rev: ${{ steps.baseline.outputs.rev }}
