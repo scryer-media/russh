@@ -2248,6 +2248,22 @@ mod tests {
         }
     }
 
+    // RFC 4253 section 4.2: the software version has no whitespace and no
+    // minus sign. The default takes it from the crate version.
+    #[test]
+    fn default_ids_have_a_valid_software_version() {
+        for id in [
+            super::Config::default().client_id,
+            crate::server::Config::default().server_id,
+        ] {
+            let SshId::Standard(id) = id else {
+                panic!("the default id is a standard one");
+            };
+            let software = id.strip_prefix("SSH-2.0-").unwrap();
+            assert!(software.bytes().all(|b| b.is_ascii_graphic() && b != b'-'), "{id}");
+        }
+    }
+
     #[tokio::test]
     async fn default_rekey_policy_preserves_the_accepted_host() {
         let first = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
