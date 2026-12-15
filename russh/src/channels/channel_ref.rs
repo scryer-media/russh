@@ -24,6 +24,14 @@ impl ChannelRef {
     }
 }
 
+// The session owns the only ChannelRef. Both ordinary removal and
+// dropping a session must release writers waiting for a window adjustment.
+impl Drop for ChannelRef {
+    fn drop(&mut self) {
+        self.window_size.close();
+    }
+}
+
 impl std::ops::Deref for ChannelRef {
     type Target = Sender<ChannelMsg>;
 
