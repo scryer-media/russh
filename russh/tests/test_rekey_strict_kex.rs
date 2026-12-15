@@ -58,9 +58,16 @@ async fn test_rekey_with_strict_kex() {
     let client_config = Arc::new(client_config);
 
     // Connect and authenticate
-    let mut session = client::connect(client_config, addr, TestClient {})
-        .await
-        .unwrap();
+    let (verified, rekey) = tokio::sync::oneshot::channel();
+    let mut session = client::connect(
+        client_config,
+        addr,
+        TestClient {
+            verified: Some(verified),
+        },
+    )
+    .await
+    .unwrap();
 
     let authenticated = session
         .authenticate_publickey(
@@ -87,8 +94,10 @@ async fn test_rekey_with_strict_kex() {
 
     session.rekey_soon().await.unwrap();
 
-    // Give rekey time to complete
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), rekey)
+        .await
+        .expect("the rekey callback must run")
+        .unwrap();
 
     // Send data after rekey to ensure connection still works
     // If the rekey failed due to strict_kex violation, this would fail
@@ -147,11 +156,25 @@ impl server::Handler for TestServer {
     }
 }
 
-struct TestClient {}
+struct TestClient {
+    verified: Option<tokio::sync::oneshot::Sender<()>>,
+}
 
 // Insecure client that accept any server key; ONLY FOR TEST
 impl client::Handler for TestClient {
     type Error = russh::Error;
+
+    async fn check_server_key_rekey(
+        &mut self,
+        previous: &PublicKeyOrCertificate,
+        presented: &PublicKeyOrCertificate,
+    ) -> Result<bool, Self::Error> {
+        assert_eq!(previous.public_key(), presented.public_key());
+        if let Some(verified) = self.verified.take() {
+            let _ = verified.send(());
+        }
+        Ok(true)
+    }
 
     async fn check_server_key(
         &mut self,
