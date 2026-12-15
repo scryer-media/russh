@@ -1,6 +1,6 @@
 [package]
 name = "russh"
-version = "0.66.0"
+version = "0.66.0+scryer.4"
 description = "A client and server SSH library."
 authors = ["Pierre-Étienne Meunier <pe@pijul.org>"]
 edition = "2024"
@@ -35,7 +35,7 @@ crypto-bigint = { version = "0.7.3", features = ["alloc"], optional = true }
 data-encoding = "2.3"
 delegate.workspace = true
 der = { version = "0.8", optional = true }
-ecdsa = { version = "0.17", optional = true }
+ecdsa = { version = "0.17.1", optional = true }
 elliptic-curve = { version = "0.14", features = ["ecdh"], optional = true }
 enum_dispatch = "0.3.13"
 flate2 = { version = "1.0.15", optional = true }
@@ -46,7 +46,7 @@ md5 = { version = "0.8", optional = true }
 num-bigint = { version = "0.5", features = ["rand_0_10"], optional = true }
 p256 = { version = "0.14", features = ["ecdh"], optional = true }
 p384 = { version = "0.14", features = ["ecdh"], optional = true }
-p521 = { version = "0.14", features = ["ecdh"], optional = true }
+p521 = { version = "0.14.1", features = ["ecdh"], optional = true }
 pkcs1 = { version = "0.8", optional = true }
 pkcs8 = { version = "0.11", features = ["std"], optional = true }
 rand_core = { version = "0.10.0" }

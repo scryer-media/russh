@@ -886,6 +886,9 @@ impl Session {
             }
         }
         debug!("disconnected");
+        // No more window adjustments can arrive. Writers must not wait
+        // for the final flush or for the client to close its half.
+        self.channels.clear();
         // Shutdown. What the last pass queued goes out first, a disconnect
         // message included; a client that ended the session itself may
         // already be gone.
@@ -1206,7 +1209,11 @@ impl Session {
     /// Close a channel.
     pub fn close(&mut self, channel: ChannelId) -> Result<(), Error> {
         if let Some(ref mut enc) = self.common.encrypted {
-            enc.close(channel)
+            enc.close(channel)?;
+            if let Some(reference) = self.channels.get(&channel) {
+                reference.window_size().close();
+            }
+            Ok(())
         } else {
             unreachable!()
         }
@@ -1514,7 +1521,7 @@ impl Session {
             let want_reply = reply_channel.is_some();
             if let Some(reply_channel) = reply_channel {
                 self.open_global_requests.push_back(
-                    crate::session::GlobalRequestResponse::TcpIpForward(reply_channel),
+                    crate::session::GlobalRequestResponse::TcpIpForward { requested: port, reply: reply_channel },
                 );
             }
             push_packet!(enc.write, {

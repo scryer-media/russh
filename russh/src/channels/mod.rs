@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -120,6 +121,7 @@ pub enum ChannelMsg {
 pub(crate) struct WindowSizeRef {
     value: Arc<Mutex<u32>>,
     notifier: Arc<Notify>,
+    closed: Arc<AtomicBool>,
 }
 
 impl WindowSizeRef {
@@ -128,6 +130,7 @@ impl WindowSizeRef {
         Self {
             value: Arc::new(Mutex::new(initial)),
             notifier,
+            closed: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -138,8 +141,13 @@ impl WindowSizeRef {
         self.notifier.notify_one();
     }
 
-    pub(crate) fn subscribe(&self) -> Arc<Notify> {
-        Arc::clone(&self.notifier)
+    pub(crate) fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.notifier.notify_waiters();
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
     }
 }
 
@@ -370,6 +378,12 @@ impl<S: From<(ChannelId, ChannelMsg)> + Send + Sync + 'static> ChannelWriteHalf<
         }
         loop {
             let mut window_size = self.window_size.value.lock().await;
+            // Create the waiter before checking close. notify_waiters covers
+            // even a Notified that has not had its first poll yet.
+            let notified = self.window_size.notifier.notified();
+            if self.window_size.is_closed() {
+                return Err(Error::SendError);
+            }
             let writable = (self.max_packet_size as usize)
                 .min(*window_size as usize)
                 .min(remaining);
@@ -380,7 +394,6 @@ impl<S: From<(ChannelId, ChannelMsg)> + Send + Sync + 'static> ChannelWriteHalf<
                 }
                 return Ok(writable);
             }
-            let notified = self.window_size.notifier.notified();
             drop(window_size);
             notified.await;
         }
@@ -439,8 +452,7 @@ impl<S: From<(ChannelId, ChannelMsg)> + Send + Sync + 'static> ChannelWriteHalf<
         io::ChannelTx::new(
             self.sender.clone(),
             self.id,
-            self.window_size.value.clone(),
-            self.window_size.subscribe(),
+            self.window_size.clone(),
             self.max_packet_size,
             ext,
         )
@@ -668,8 +680,7 @@ impl<S: From<(ChannelId, ChannelMsg)> + Send + Sync + 'static> Channel<S> {
             io::ChannelTx::new(
                 self.write_half.sender.clone(),
                 self.write_half.id,
-                self.write_half.window_size.value.clone(),
-                self.write_half.window_size.subscribe(),
+                self.write_half.window_size.clone(),
                 self.write_half.max_packet_size,
                 None,
             ),
@@ -793,6 +804,44 @@ mod tests {
         write_half.data_bytes(Bytes::new()).await.unwrap();
 
         assert!(receiver.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn closing_a_zero_window_wakes_all_writers_and_stays_closed() {
+        use tokio::io::AsyncWriteExt;
+
+        let (sender, _receiver) = mpsc::channel(8);
+        let (channel, reference) =
+            Channel::<(ChannelId, ChannelMsg)>::new(ChannelId(9), sender, 1024, 0, 8);
+        let mut writer = channel.make_writer();
+        let mut other = channel.make_writer();
+        let mut write = std::pin::pin!(writer.write(b"a"));
+        let mut second = std::pin::pin!(other.write(b"b"));
+        let mut owned = std::pin::pin!(channel.data_bytes(Bytes::from_static(b"c")));
+        // Poll with distinct wakers. Simply awaiting the futures after
+        // close would poll them again even if the wakeup were missing.
+        #[derive(Default)]
+        struct WakeFlag(AtomicBool);
+        impl std::task::Wake for WakeFlag {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        fn register<F: std::future::Future>(f: std::pin::Pin<&mut F>) -> Arc<WakeFlag> {
+            let flag = Arc::new(WakeFlag::default());
+            let waker = std::task::Waker::from(flag.clone());
+            assert!(f.poll(&mut std::task::Context::from_waker(&waker)).is_pending());
+            flag
+        }
+        let flags = [register(write.as_mut()), register(second.as_mut()), register(owned.as_mut())];
+        drop(reference);
+        for flag in flags {
+            assert!(flag.0.load(Ordering::Acquire));
+        }
+        assert_eq!(write.await.unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
+        assert_eq!(second.await.unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
+        assert!(matches!(owned.await, Err(Error::SendError)));
+        assert!(matches!(channel.data_bytes(Bytes::from_static(b"d")).await, Err(Error::SendError)));
     }
 
     #[tokio::test]

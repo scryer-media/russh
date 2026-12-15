@@ -859,6 +859,31 @@ pub(crate) struct NewKeys {
     pub session_id: CryptoVec,
 }
 
+// RFC 4254 section 7.1: only a request for port zero asks for a
+// port in the success payload. A fixed listener already knows its port.
+pub(crate) fn forwarded_port(requested: u32, reader: &mut impl ssh_encoding::Reader) -> Option<u32> {
+    use ssh_encoding::Decode;
+    if requested != 0 {
+        return Some(0);
+    }
+    let allocated = u32::decode(reader).ok()?;
+    (reader.is_finished() && (1..=u32::from(u16::MAX)).contains(&allocated)).then_some(allocated)
+}
+
+#[cfg(test)]
+mod forwarding_tests {
+    use super::forwarded_port;
+
+    #[test]
+    fn only_an_allocation_consumes_a_port() {
+        let reply = 2222u32.to_be_bytes();
+        assert_eq!(forwarded_port(0, &mut &reply[..]), Some(2222));
+        assert_eq!(forwarded_port(2222, &mut &[][..]), Some(0));
+        assert_eq!(forwarded_port(2222, &mut &reply[..]), Some(0));
+        assert_eq!(forwarded_port(0, &mut &[][..]), None);
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum GlobalRequestResponse {
     /// request was for Keepalive, ignore result
@@ -868,7 +893,7 @@ pub(crate) enum GlobalRequestResponse {
     /// request was for NoMoreSessions, disallow additional sessions
     NoMoreSessions,
     /// request was for TcpIpForward, sends Some(port) for success or None for failure
-    TcpIpForward(oneshot::Sender<Option<u32>>),
+    TcpIpForward { requested: u32, reply: oneshot::Sender<Option<u32>> },
     /// request was for CancelTcpIpForward, sends true for success or false for failure
     CancelTcpIpForward(oneshot::Sender<bool>),
     /// request was for StreamLocalForward, sends true for success or false for failure

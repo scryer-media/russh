@@ -1529,6 +1529,11 @@ impl Session {
                 let channel_num = map_err!(ChannelId::decode(r))?;
                 map_err!(ensure_end(r))?;
                 if !self.common.is_established_channel(channel_num) {
+                    // A locally closed channel has left the encrypted map.
+                    // A pending open, however, still owns its reference.
+                    if self.common.encrypted.as_ref().is_some_and(|enc| !enc.channels.contains_key(&channel_num)) {
+                        self.channels.remove(&channel_num);
+                    }
                     return Ok(());
                 }
                 if let Some(ref mut enc) = self.common.encrypted {
@@ -2003,29 +2008,8 @@ impl Session {
                         map_err!(ensure_end(r))?;
                         let _ = return_channel.send(());
                     }
-                    Some(GlobalRequestResponse::TcpIpForward(return_channel)) => {
-                        let result = if r.is_finished() {
-                            // If a specific port was requested, the reply has no data
-                            Some(0)
-                        } else {
-                            match u32::decode(r) {
-                                Ok(port) => {
-                                    if let Err(e) = ensure_end(r) {
-                                        error!(
-                                            "Error parsing port for TcpIpForward request: {e:?}"
-                                        );
-                                        None
-                                    } else {
-                                        Some(port)
-                                    }
-                                }
-                                Err(e) => {
-                                    error!("Error parsing port for TcpIpForward request: {e:?}");
-                                    None
-                                }
-                            }
-                        };
-                        let _ = return_channel.send(result);
+                    Some(GlobalRequestResponse::TcpIpForward { requested, reply }) => {
+                        let _ = reply.send(crate::session::forwarded_port(requested, r));
                     }
                     Some(GlobalRequestResponse::CancelTcpIpForward(return_channel)) => {
                         map_err!(ensure_end(r))?;
@@ -2047,7 +2031,7 @@ impl Session {
                     Some(GlobalRequestResponse::Ping(return_channel)) => {
                         let _ = return_channel.send(());
                     }
-                    Some(GlobalRequestResponse::TcpIpForward(return_channel)) => {
+                    Some(GlobalRequestResponse::TcpIpForward { reply: return_channel, .. }) => {
                         let _ = return_channel.send(None);
                     }
                     Some(GlobalRequestResponse::CancelTcpIpForward(return_channel)) => {

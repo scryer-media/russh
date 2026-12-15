@@ -13,6 +13,15 @@ use ssh_key::PrivateKey;
 
 #[tokio::test]
 async fn test_rekey_with_strict_kex() {
+    exercise_rekey(true).await;
+}
+
+#[tokio::test]
+async fn rejected_rekey_ends_the_session_before_kex_done() {
+    exercise_rekey(false).await;
+}
+
+async fn exercise_rekey(accept: bool) {
     let _ = env_logger::try_init();
 
     // Generate keys
@@ -58,9 +67,19 @@ async fn test_rekey_with_strict_kex() {
     let client_config = Arc::new(client_config);
 
     // Connect and authenticate
-    let mut session = client::connect(client_config, addr, TestClient {})
-        .await
-        .unwrap();
+    let (verified, rekey) = tokio::sync::oneshot::channel();
+    let completed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut session = client::connect(
+        client_config,
+        addr,
+        TestClient {
+            verified: Some(verified),
+            accept,
+            completed: Arc::clone(&completed),
+        },
+    )
+    .await
+    .unwrap();
 
     let authenticated = session
         .authenticate_publickey(
@@ -87,8 +106,19 @@ async fn test_rekey_with_strict_kex() {
 
     session.rekey_soon().await.unwrap();
 
-    // Give rekey time to complete
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), rekey)
+        .await
+        .expect("the rekey callback must run")
+        .unwrap();
+
+    if !accept {
+        let result = tokio::time::timeout(std::time::Duration::from_secs(10), session)
+            .await
+            .expect("rejected rekey must disconnect");
+        assert!(matches!(result, Err(Error::UnknownKey)), "{result:?}");
+        assert_eq!(completed.load(std::sync::atomic::Ordering::SeqCst), 1);
+        return;
+    }
 
     // Send data after rekey to ensure connection still works
     // If the rekey failed due to strict_kex violation, this would fail
@@ -101,6 +131,8 @@ async fn test_rekey_with_strict_kex() {
         }
         msg => panic!("Unexpected message after rekey: {msg:?}"),
     }
+
+    assert_eq!(completed.load(std::sync::atomic::Ordering::SeqCst), 2);
 
     // Close the channel
     channel.eof().await.unwrap();
@@ -147,11 +179,40 @@ impl server::Handler for TestServer {
     }
 }
 
-struct TestClient {}
+struct TestClient {
+    accept: bool,
+    completed: Arc<std::sync::atomic::AtomicUsize>,
+    verified: Option<tokio::sync::oneshot::Sender<()>>,
+}
 
 // Insecure client that accept any server key; ONLY FOR TEST
 impl client::Handler for TestClient {
     type Error = russh::Error;
+
+    async fn check_server_key_rekey(
+        &mut self,
+        server_key: client::RekeyServerKey<'_>,
+    ) -> Result<bool, Self::Error> {
+        assert_eq!(
+            server_key.previous.public_key(),
+            server_key.presented.public_key()
+        );
+        if let Some(verified) = self.verified.take() {
+            let _ = verified.send(());
+        }
+        Ok(self.accept)
+    }
+
+    async fn kex_done(
+        &mut self,
+        _: Option<&[u8]>,
+        _: &Names,
+        _: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        self.completed
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
 
     async fn check_server_key(
         &mut self,

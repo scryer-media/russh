@@ -102,6 +102,8 @@ pub struct Session {
     inbound_channel_receiver: Receiver<Msg>,
     open_global_requests: VecDeque<GlobalRequestResponse>,
     server_sig_algs: Option<Vec<Algorithm>>,
+    // Last identity accepted on this transport. A reconnect starts afresh.
+    accepted_host: Option<Box<PublicKeyOrCertificate>>,
     /// Number of EXT_INFO messages received (RFC 8308 allows at most two).
     ext_info_count: u8,
     /// USERAUTH_REQUESTs sent and not yet answered with success or failure
@@ -1321,6 +1323,31 @@ async fn start_reading<R: AsyncRead + Unpin>(
 }
 
 impl Session {
+    async fn accept_host<H: Handler>(
+        &mut self,
+        handler: &mut H,
+        presented: Option<PublicKeyOrCertificate>,
+    ) -> Result<(), H::Error> {
+        let Some(presented) = presented else {
+            // Only a keyless exchange may continue without an identity.
+            return if self.accepted_host.is_none() {
+                Ok(())
+            } else {
+                Err(Error::UnknownKey.into())
+            };
+        };
+        let accepted = match self.accepted_host.as_deref() {
+            Some(previous) => handler.check_server_key_rekey(RekeyServerKey { previous, presented: &presented }).await?,
+            None if self.common.encrypted.is_some() => return Err(Error::Inconsistent.into()),
+            None => handler.check_server_key(&presented).await?,
+        };
+        if !accepted {
+            return Err(Error::UnknownKey.into());
+        }
+        self.accepted_host = Some(Box::new(presented));
+        Ok(())
+    }
+
     fn maybe_decompress(&mut self, buffer: &SSHBuffer) -> Result<IncomingSshPacket, Error> {
         if let Some(ref mut enc) = self.common.encrypted {
             let mut decomp = Vec::new();
@@ -1367,6 +1394,7 @@ impl Session {
             server_sig_algs: None,
             ext_info_count: 0,
             pending_auth_requests: 0,
+            accepted_host: None,
         }
     }
 
@@ -1392,6 +1420,9 @@ impl Session {
         self.receiver.close();
         self.priority_receiver.close();
         self.inbound_channel_receiver.close();
+        // A disconnected handler may join tasks waiting for window credit.
+        // Drop the session's channel references before any teardown await.
+        self.channels.clear();
         map_err!(stream_write.shutdown().await)?;
         match result {
             Ok(v) => {
@@ -2120,6 +2151,13 @@ async fn reply<H: Handler>(
                     session.common.strict_kex =
                         session.common.strict_kex || newkeys.names.strict_kex();
 
+                    // Check the identity before handing over a shared secret,
+                    // installing keys or flushing any pending channel traffic.
+                    let presented = server_host_certificate
+                        .map(PublicKeyOrCertificate::from)
+                        .or_else(|| server_host_key.map(PublicKeyOrCertificate::from));
+                    session.accept_host(handler, presented).await?;
+
                     if session.common.encrypted.is_some() {
                         // This is a rekey
                         handler
@@ -2144,23 +2182,6 @@ async fn reply<H: Handler>(
                         session.pending_reads = pending;
                         session.pending_len = 0;
                     } else {
-                        // This is the initial kex
-                        // A certificate replaces the key check rather than
-                        // adding to it. The key inside a certificate is not
-                        // something the client was ever told to trust — asking
-                        // about it as well would invite an implementation to
-                        // answer yes to the wrong question.
-                        if let Some(certificate) = server_host_certificate {
-                            if !handler.check_server_key(&certificate.into()).await? {
-                                return Err(crate::Error::UnknownKey.into());
-                            }
-                        } else if let Some(server_host_key) = server_host_key {
-                            let check = handler.check_server_key(&server_host_key.into()).await?;
-                            if !check {
-                                return Err(crate::Error::UnknownKey.into());
-                            }
-                        }
-
                         handler
                             .kex_done(newkeys.kex.shared_secret_bytes(), &newkeys.names, session)
                             .await?;
@@ -2224,6 +2245,43 @@ mod tests {
             _: &PublicKeyOrCertificate,
         ) -> Result<bool, Self::Error> {
             Ok(true)
+        }
+    }
+
+    // RFC 4253 section 4.2: the software version has no whitespace and no
+    // minus sign. The default takes it from the crate version.
+    #[test]
+    fn default_ids_have_a_valid_software_version() {
+        for id in [
+            super::Config::default().client_id,
+            crate::server::Config::default().server_id,
+        ] {
+            let SshId::Standard(id) = id else {
+                panic!("the default id is a standard one");
+            };
+            let software = id.strip_prefix("SSH-2.0-").unwrap();
+            assert!(software.bytes().all(|b| b.is_ascii_graphic() && b != b'-'), "{id}");
+        }
+    }
+
+    #[tokio::test]
+    async fn default_rekey_policy_preserves_the_accepted_host() {
+        let first = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let next = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let (mut session, _sender, _replies) = keyboard_interactive_session();
+        let accepted = || Some(first.public_key().clone().into());
+        session.accepted_host = accepted().map(Box::new);
+        session.accept_host(&mut TestHandler, accepted()).await.unwrap();
+        let changed = Some(next.public_key().clone().into());
+        for candidate in [changed, None] {
+            assert!(matches!(
+                session.accept_host(&mut TestHandler, candidate).await,
+                Err(Error::UnknownKey)
+            ));
+            assert_eq!(
+                session.accepted_host.as_ref().unwrap().public_key(),
+                *first.public_key()
+            );
         }
     }
 
@@ -2897,6 +2955,16 @@ impl Default for Config {
     }
 }
 
+/// The two identities a client compares during a signed rekey.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy)]
+pub struct RekeyServerKey<'a> {
+    /// The host key or certificate presented in this exchange.
+    pub presented: &'a PublicKeyOrCertificate,
+    /// The identity accepted at the last successful exchange.
+    pub previous: &'a PublicKeyOrCertificate,
+}
+
 /// A client handler. Note that messages can be received from the
 /// server at any time during a session.
 ///
@@ -2934,6 +3002,24 @@ pub trait Handler: Sized + Send {
         server_public_key: &PublicKeyOrCertificate,
     ) -> impl Future<Output = Result<bool, Self::Error>> + Send {
         async { Ok(false) }
+    }
+
+    /// Decide whether a signed rekey may replace the last accepted identity.
+    ///
+    /// The default keeps the original key and certificate. A client with a
+    /// separate rotation policy can override this method. As at initial
+    /// exchange, a certificate is not automatically trusted by its issuer.
+    /// Returning false closes the session before `kex_done` runs.
+    /// The session awaits this decision and cannot process new requests
+    /// from the callback until it returns.
+    fn check_server_key_rekey(
+        &mut self,
+        server_key: RekeyServerKey<'_>,
+    ) -> impl Future<Output = Result<bool, Self::Error>> + Send {
+        let RekeyServerKey { previous, presented } = server_key;
+        let same = previous.public_key().key_data() == presented.public_key().key_data()
+            && previous.certificate() == presented.certificate();
+        async move { Ok(same) }
     }
 
     /// Called when key exchange has completed.
