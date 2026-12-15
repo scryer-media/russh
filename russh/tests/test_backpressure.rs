@@ -273,3 +273,127 @@ impl russh::server::Handler for HandleBackpressureServer {
         Ok(())
     }
 }
+
+// Keep both sessions alive after the disconnect. Neither writer can rely
+// on Session::drop to release a pending window wait.
+#[tokio::test]
+async fn disconnect_releases_writers_before_callback_and_peer_eof() -> anyhow::Result<()> {
+    use tokio::io::{duplex, join, split};
+    use tokio::sync::oneshot;
+
+    struct Peer(Option<oneshot::Sender<Channel<Msg>>>);
+    impl server::Handler for Peer {
+        type Error = anyhow::Error;
+
+        async fn auth_none(&mut self, _: &str) -> anyhow::Result<Auth> {
+            Ok(Auth::Accept)
+        }
+
+        async fn channel_open_session(
+            &mut self,
+            channel: Channel<Msg>,
+            reply: server::ChannelOpenHandle,
+            _: &mut Session,
+        ) -> anyhow::Result<()> {
+            reply.accept().await;
+            assert!(self.0.take().unwrap().send(channel).is_ok());
+            Ok(())
+        }
+    }
+
+    struct WaitingClient {
+        entered: Option<oneshot::Sender<()>>,
+        release: oneshot::Receiver<()>,
+    }
+    impl client::Handler for WaitingClient {
+        type Error = anyhow::Error;
+
+        async fn check_server_key(&mut self, _: &PublicKeyOrCertificate) -> anyhow::Result<bool> {
+            Ok(true)
+        }
+
+        async fn disconnected(
+            &mut self,
+            reason: client::DisconnectReason<Self::Error>,
+        ) -> anyhow::Result<()> {
+            assert!(matches!(
+                reason,
+                client::DisconnectReason::ReceivedDisconnect(_)
+            ));
+            self.entered.take().unwrap().send(()).unwrap();
+            (&mut self.release).await?;
+            Ok(())
+        }
+    }
+
+    let (opened, peer) = oneshot::channel();
+    let (entered, callback) = oneshot::channel();
+    let (release, wait) = oneshot::channel();
+    let (socket, other) = duplex(65536);
+    let (read, mut write) = split(other);
+    let (send, mut receive) = duplex(65536);
+    // Forward client writes but withhold EOF until the test releases the relay.
+    let relay = tokio::spawn(async move {
+        tokio::io::copy(&mut receive, &mut write).await.unwrap();
+        write
+    });
+    let server_config = server::Config {
+        keys: vec![PrivateKey::random(
+            &mut rand::rng(),
+            ssh_key::Algorithm::Ed25519,
+        )?],
+        window_size: 0,
+        ..Default::default()
+    };
+    let client_config = client::Config {
+        window_size: 0,
+        ..Default::default()
+    };
+    let (server, mut session) = tokio::try_join!(
+        server::run_stream(Arc::new(server_config), socket, Peer(Some(opened))),
+        client::connect_stream(
+            Arc::new(client_config),
+            join(read, send),
+            WaitingClient {
+                entered: Some(entered),
+                release: wait
+            }
+        )
+    )?;
+    assert!(session.authenticate_none("user").await?.success());
+    let channel = session.channel_open_session().await?;
+    let peer = peer.await?;
+    let mut client_writer = channel.make_writer();
+    let mut server_writer = peer.make_writer();
+    let client_write = client_writer.write(b"x");
+    let server_write = server_writer.write(b"x");
+    tokio::pin!(client_write, server_write);
+    assert!(futures::poll!(&mut client_write).is_pending());
+    assert!(futures::poll!(&mut server_write).is_pending());
+    server
+        .handle()
+        .disconnect(
+            russh::Disconnect::ByApplication,
+            String::new(),
+            String::new(),
+        )
+        .await?;
+    timeout(Duration::from_secs(5), callback).await??;
+    let (client_result, server_result) = timeout(Duration::from_secs(3), async {
+        tokio::join!(client_write, server_write)
+    })
+    .await?;
+    assert_eq!(
+        client_result.unwrap_err().kind(),
+        std::io::ErrorKind::BrokenPipe
+    );
+    assert_eq!(
+        server_result.unwrap_err().kind(),
+        std::io::ErrorKind::BrokenPipe
+    );
+    release.send(()).unwrap();
+    drop(relay.await?);
+    session.await?;
+    server.await?;
+    Ok(())
+}

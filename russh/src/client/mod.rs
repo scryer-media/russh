@@ -1337,7 +1337,7 @@ impl Session {
             };
         };
         let accepted = match self.accepted_host.as_deref() {
-            Some(previous) => handler.check_server_key_rekey(previous, &presented).await?,
+            Some(previous) => handler.check_server_key_rekey(RekeyServerKey { previous, presented: &presented }).await?,
             None if self.common.encrypted.is_some() => return Err(Error::Inconsistent.into()),
             None => handler.check_server_key(&presented).await?,
         };
@@ -1420,6 +1420,9 @@ impl Session {
         self.receiver.close();
         self.priority_receiver.close();
         self.inbound_channel_receiver.close();
+        // A disconnected handler may join tasks waiting for window credit.
+        // Drop the session's channel references before any teardown await.
+        self.channels.clear();
         map_err!(stream_write.shutdown().await)?;
         match result {
             Ok(v) => {
@@ -2936,6 +2939,16 @@ impl Default for Config {
     }
 }
 
+/// The two identities a client compares during a signed rekey.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy)]
+pub struct RekeyServerKey<'a> {
+    /// The host key or certificate presented in this exchange.
+    pub presented: &'a PublicKeyOrCertificate,
+    /// The identity accepted at the last successful exchange.
+    pub previous: &'a PublicKeyOrCertificate,
+}
+
 /// A client handler. Note that messages can be received from the
 /// server at any time during a session.
 ///
@@ -2981,11 +2994,13 @@ pub trait Handler: Sized + Send {
     /// separate rotation policy can override this method. As at initial
     /// exchange, a certificate is not automatically trusted by its issuer.
     /// Returning false closes the session before `kex_done` runs.
+    /// The session awaits this decision and cannot process new requests
+    /// from the callback until it returns.
     fn check_server_key_rekey(
         &mut self,
-        previous: &PublicKeyOrCertificate,
-        presented: &PublicKeyOrCertificate,
+        server_key: RekeyServerKey<'_>,
     ) -> impl Future<Output = Result<bool, Self::Error>> + Send {
+        let RekeyServerKey { previous, presented } = server_key;
         let same = previous.public_key().key_data() == presented.public_key().key_data()
             && previous.certificate() == presented.certificate();
         async move { Ok(same) }

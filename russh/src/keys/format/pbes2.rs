@@ -291,13 +291,16 @@ mod tests {
     #[test]
     fn round_trip() {
         let plaintext = b"private key info";
-        let encrypted = encrypt(plaintext, b"password", 2048).unwrap();
-        assert_eq!(&decrypt(&encrypted, b"password").unwrap()[..], plaintext);
+        let mut password = [0u8; 32];
+        fill_random(&mut password);
+        let encrypted = encrypt(plaintext, &password, 2048).unwrap();
+        assert_eq!(&decrypt(&encrypted, &password).unwrap()[..], plaintext);
         // CBC padding is not authentication. With a random salt and IV
         // the wrong password can still produce valid padding. Check that
         // it never recovers the plaintext. The fixed OpenSSL vectors below
         // separately verify rejection of known padding errors.
-        if let Ok(other) = decrypt(&encrypted, b"wrong password") {
+        password[0] ^= 1;
+        if let Ok(other) = decrypt(&encrypted, &password) {
             assert_ne!(&other[..], plaintext);
         }
     }

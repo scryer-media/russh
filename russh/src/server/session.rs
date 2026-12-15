@@ -886,6 +886,9 @@ impl Session {
             }
         }
         debug!("disconnected");
+        // No more window adjustments can arrive. Writers must not wait
+        // for the final flush or for the client to close its half.
+        self.channels.clear();
         // Shutdown. What the last pass queued goes out first, a disconnect
         // message included; a client that ended the session itself may
         // already be gone.
