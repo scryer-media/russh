@@ -291,8 +291,7 @@ mod tests {
     #[test]
     fn round_trip() {
         let plaintext = b"private key info";
-        let mut password = [0u8; 32];
-        fill_random(&mut password);
+        let mut password = rand::random::<[u8; 32]>();
         let encrypted = encrypt(plaintext, &password, 2048).unwrap();
         assert_eq!(&decrypt(&encrypted, &password).unwrap()[..], plaintext);
         // CBC padding is not authentication. With a random salt and IV
