@@ -293,7 +293,13 @@ mod tests {
         let plaintext = b"private key info";
         let encrypted = encrypt(plaintext, b"password", 2048).unwrap();
         assert_eq!(&decrypt(&encrypted, b"password").unwrap()[..], plaintext);
-        assert!(decrypt(&encrypted, b"wrong password").is_err());
+        // CBC padding is not authentication. With a random salt and IV
+        // the wrong password can still produce valid padding. Check that
+        // it never recovers the plaintext. The fixed OpenSSL vectors below
+        // separately verify rejection of known padding errors.
+        if let Ok(other) = decrypt(&encrypted, b"wrong password") {
+            assert_ne!(&other[..], plaintext);
+        }
     }
 
     #[test]

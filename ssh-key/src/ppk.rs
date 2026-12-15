@@ -10,6 +10,7 @@ use aws_lc_rs::hmac::{self, HMAC_SHA1_FOR_LEGACY_USE_ONLY, HMAC_SHA256};
 use core::fmt::{Debug, Display};
 use core::num::ParseIntError;
 use core::str::FromStr;
+use zeroize::Zeroizing;
 
 use crate::private::KeypairData;
 use crate::public::KeyData;
@@ -110,19 +111,19 @@ pub(crate) enum Cipher {
     Aes256Cbc,
 }
 
-type Aes256CbcKey = [u8; 32];
-type Aes256CbcIv = [u8; 16];
-type HmacKey = Vec<u8>;
+type Aes256CbcKey = Zeroizing<[u8; 32]>;
+type Aes256CbcIv = Zeroizing<[u8; 16]>;
+type HmacKey = Zeroizing<Vec<u8>>;
 
 const PPK_V2_MAC_PREFIX: &str = "putty-private-key-file-mac-key";
 
 /// SHA-1 over the concatenation of `parts`.
-fn sha1(parts: &[&[u8]]) -> Vec<u8> {
+fn sha1(parts: &[&[u8]]) -> HmacKey {
     let mut hash = digest::Context::new(&SHA1_FOR_LEGACY_USE_ONLY);
     for part in parts {
         hash.update(part);
     }
-    hash.finish().as_ref().to_vec()
+    Zeroizing::new(hash.finish().as_ref().to_vec())
 }
 
 /// Decode a hex string of either case.
@@ -154,26 +155,24 @@ impl Cipher {
     ) -> Result<(Aes256CbcKey, Aes256CbcIv, HmacKey), Error> {
         match &kdf {
             Kdf::Argon2 { .. } => {
-                let mut key_iv_mac = vec![0; 80];
-                kdf.derive(password.as_bytes(), &mut key_iv_mac)?;
+                let mut key_iv_mac = Zeroizing::new([0u8; 80]);
+                kdf.derive(password.as_bytes(), &mut key_iv_mac[..])?;
                 let key = &key_iv_mac[..32];
                 let iv = &key_iv_mac[32..48];
                 let mac_key = &key_iv_mac[48..80];
                 Ok((
                     #[allow(clippy::unwrap_used)] // const size
-                    key.try_into().unwrap(),
+                    Zeroizing::new(key.try_into().unwrap()),
                     #[allow(clippy::unwrap_used)] // const size
-                    iv.try_into().unwrap(),
-                    mac_key.into(),
+                    Zeroizing::new(iv.try_into().unwrap()),
+                    Zeroizing::new(mac_key.to_vec()),
                 ))
             }
             Kdf::PpkV2 => {
-                let mut hashes = sha1(&[&[0, 0, 0, 0], password.as_bytes()]);
-                hashes.extend_from_slice(&sha1(&[&[0, 0, 0, 1], password.as_bytes()]));
-
-                #[allow(clippy::unwrap_used)] // known size
-                let aes_key = hashes[..32].try_into().unwrap();
-                let iv = [0; 16];
+                let mut aes_key = Aes256CbcKey::default();
+                aes_key[..20].copy_from_slice(&sha1(&[&[0, 0, 0, 0], password.as_bytes()]));
+                aes_key[20..].copy_from_slice(&sha1(&[&[0, 0, 0, 1], password.as_bytes()])[..12]);
+                let iv = Aes256CbcIv::default();
 
                 let mac_key = sha1(&[PPK_V2_MAC_PREFIX.as_bytes(), password.as_bytes()]);
 
@@ -182,25 +181,21 @@ impl Cipher {
         }
     }
 
-    pub(crate) fn derive_mac_key(&self, kdf: &Kdf, password: &str) -> Result<HmacKey, Error> {
-        Ok(Cipher::derive_aes_params(kdf, password)?.2)
-    }
-
-    pub(crate) fn decrypt(&self, buf: &mut [u8], kdf: &Kdf, password: &str) -> Result<(), Error> {
-        let (key, iv, _) = Cipher::derive_aes_params(kdf, password)?;
+    // Both keys come from the same derivation. Drop the AES material
+    // immediately after decrypting and retain only the authentication key.
+    fn decrypt(&self, buf: &mut [u8], kdf: &Kdf, password: &str) -> Result<HmacKey, Error> {
+        let (key, iv, mac) = Cipher::derive_aes_params(kdf, password)?;
         match self {
-            Cipher::Aes256Cbc => crate::Cipher::Aes256Cbc
-                .decrypt(&key, &iv, buf, None)
-                .map_err(Into::into),
+            Cipher::Aes256Cbc => crate::Cipher::Aes256Cbc.decrypt(&key[..], &iv[..], buf, None)?,
         }
+        Ok(mac)
     }
 }
 
-#[derive(Debug)]
 pub(crate) struct PpkEncryption {
     pub cipher: Cipher,
     pub kdf: Kdf,
-    pub passphrase: String,
+    pub passphrase: Zeroizing<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -237,7 +232,7 @@ pub(crate) struct PpkWrapper {
     pub version: u8,
     pub algorithm: Algorithm,
     pub public_key: Option<Vec<u8>>,
-    pub private_key: Option<Vec<u8>>,
+    pub private_key: Option<Zeroizing<Vec<u8>>>,
     pub values: BTreeMap<PpkKey, String>,
 }
 
@@ -347,7 +342,10 @@ impl TryFrom<&str> for PpkWrapper {
             if key.ends_with("-Lines") {
                 let n_lines: usize = value.parse().map_err(PpkParseError::InvalidInteger)?;
 
-                let mut content = Vec::new();
+                // Reserve once so a growing allocation cannot leave a copy
+                // of an earlier base64 fragment behind.
+                let size = lines.clone().take(n_lines).map(str::len).sum();
+                let mut content = Zeroizing::new(Vec::with_capacity(size));
                 for _ in 0..n_lines {
                     let line = lines.next().ok_or(PpkParseError::Eof)?;
                     content.extend_from_slice(line.as_bytes());
@@ -358,7 +356,7 @@ impl TryFrom<&str> for PpkWrapper {
 
                 match key {
                     "Public-Lines" => public_key = Some(decoded.to_vec()),
-                    "Private-Lines" => private_key = Some(decoded.to_vec()),
+                    "Private-Lines" => private_key = Some(Zeroizing::new(decoded.to_vec())),
                     _ => return Err(PpkParseError::UnknownKey(key.into())),
                 }
             } else {
@@ -386,7 +384,10 @@ pub(crate) struct PpkContainer {
 }
 
 impl PpkContainer {
-    pub(crate) fn new(mut ppk: PpkWrapper, passphrase: Option<String>) -> Result<Self, Error> {
+    pub(crate) fn new(
+        mut ppk: PpkWrapper,
+        passphrase: Option<Zeroizing<String>>,
+    ) -> Result<Self, Error> {
         let encryption = match ppk.values.get(&PpkKey::Encryption).map(String::as_str) {
             None | Some("none") => None,
             Some("aes256-cbc") => {
@@ -425,36 +426,33 @@ impl PpkContainer {
         let public_key = ppk.public_key.ok_or(PpkParseError::MissingPublicKey)?;
         let mut private_key = ppk.private_key.ok_or(PpkParseError::MissingPrivateKey)?;
 
-        if let Some(enc) = &encryption {
-            enc.cipher
-                .decrypt(&mut private_key, &enc.kdf, &enc.passphrase)?;
-        }
-
-        let mac_buffer = {
-            let mut buf = vec![];
-            ppk.algorithm.encode(&mut buf)?;
-            ppk.values
-                .get(&PpkKey::Encryption)
-                .map(String::as_bytes)
-                .unwrap_or_default()
-                .encode(&mut buf)?;
-            comment
-                .as_ref()
-                .map(String::as_bytes)
-                .unwrap_or_default()
-                .encode(&mut buf)?;
-            public_key.encode(&mut buf)?;
-            private_key.encode(&mut buf)?;
-            buf
-        };
-
         let hmac_key = match &encryption {
             None => match ppk.version {
                 2 => sha1(&[PPK_V2_MAC_PREFIX.as_bytes()]),
                 3 => HmacKey::default(),
                 _ => unreachable!(),
             },
-            Some(enc) => enc.cipher.derive_mac_key(&enc.kdf, &enc.passphrase)?,
+            Some(enc) => enc
+                .cipher
+                .decrypt(&mut private_key, &enc.kdf, &enc.passphrase)?,
+        };
+
+        let mac_buffer = {
+            let mut buf = Zeroizing::new(Vec::new());
+            ppk.algorithm.encode(&mut *buf)?;
+            ppk.values
+                .get(&PpkKey::Encryption)
+                .map(String::as_bytes)
+                .unwrap_or_default()
+                .encode(&mut *buf)?;
+            comment
+                .as_ref()
+                .map(String::as_bytes)
+                .unwrap_or_default()
+                .encode(&mut *buf)?;
+            public_key.encode(&mut *buf)?;
+            private_key.as_slice().encode(&mut *buf)?;
+            buf
         };
 
         let hmac_algorithm = match ppk.version {
@@ -517,7 +515,6 @@ fn decode_private_key_as(
             // PPK encodes Ed25519 private exponent as an mpint
             use crate::Mpint;
             use crate::private::{Ed25519Keypair, Ed25519PrivateKey};
-            use zeroize::Zeroizing;
 
             // Copy and pad exponent
             let mut buf = Zeroizing::new([0u8; Ed25519PrivateKey::BYTE_SIZE]);
