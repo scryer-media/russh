@@ -2453,7 +2453,7 @@ dependencies = [
 
 [[package]]
 name = "russh"
-version = "0.66.0+scryer.4"
+version = "0.66.0+scryer.5"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
