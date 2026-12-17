@@ -236,7 +236,8 @@ mod tests {
         assert_eq!(ciphertext, plaintext);
     }
 
-    /// AWS-LC refuses 3DES keys whose three DES keys are not distinct.
+    /// AWS-LC refuses to encrypt with 3DES keys whose three DES keys are not
+    /// distinct. Decryption with them is accepted from aws-lc-rs 1.20 on.
     #[cfg(feature = "des")]
     #[allow(deprecated)]
     #[test]
@@ -245,6 +246,5 @@ mod tests {
         key.copy_within(..8, 16);
         let iv = [0u8; 8];
         assert!(CbcEncryptor::new(&DES_EDE3_FOR_LEGACY_USE_ONLY, &key, &iv).is_err());
-        assert!(CbcDecryptor::new(&DES_EDE3_FOR_LEGACY_USE_ONLY, &key, &iv).is_err());
     }
 }
