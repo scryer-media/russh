@@ -1,6 +1,6 @@
 [package]
 name = "russh"
-version = "0.66.0+scryer.4"
+version = "0.66.0+scryer.5"
 description = "A client and server SSH library."
 authors = ["Pierre-Étienne Meunier <pe@pijul.org>"]
 edition = "2024"
@@ -26,7 +26,7 @@ aws-lc-rs = { version = "1.19", optional = true, default-features = false, featu
 ] }
 # Only for scrypt and for ML-DSA signing with a context string, which
 # aws-lc-rs does not expose. Must stay on the version aws-lc-rs itself links.
-aws-lc-sys = { version = "0.47", default-features = false }
+aws-lc-sys = { version = ">=0.47, <1", default-features = false }
 bitflags = "2.0"
 byteorder.workspace = true
 bytes.workspace = true
