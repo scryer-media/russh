@@ -2975,10 +2975,6 @@ pub struct Config {
     pub maximum_packet_size: u32,
     /// Buffer size for each channel (a number of unprocessed messages to store before propagating backpressure to the TCP stream)
     pub channel_buffer_size: usize,
-    /// Maximum number of open channels on a connection. Channel opens that
-    /// the handler has not answered yet count too. Opens over the limit are
-    /// refused with `SSH_OPEN_RESOURCE_SHORTAGE`
-    pub max_channels: usize,
     /// Lists of preferred algorithms.
     pub preferred: negotiation::Preferred,
     /// Time after which the connection is garbage-collected.
@@ -3008,7 +3004,6 @@ impl Default for Config {
             window_size: 2097152,
             maximum_packet_size: 32768,
             channel_buffer_size: 100,
-            max_channels: 1024,
             preferred: Default::default(),
             inactivity_timeout: None,
             keepalive_interval: None,

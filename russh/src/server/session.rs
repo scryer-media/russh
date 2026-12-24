@@ -1926,18 +1926,16 @@ mod tests {
     }
 
     /// Replies to channel opens are held back during a rekey that we started.
-    /// At most `max_channels` opens may each hold a channel and a queued reply
+    /// At most `MAX_CHANNELS` opens may each hold a channel and a queued reply
     #[tokio::test]
     async fn channel_open_flood_during_stalled_rekey_is_bounded() {
-        const MAX_CHANNELS: usize = 4;
+        use crate::MAX_CHANNELS;
+
         let mut session = authenticated_session();
         allow_rekey(
             &mut session,
             crate::Limits::new(0, 0, Duration::from_secs(3600)),
         );
-        Arc::get_mut(&mut session.common.config)
-            .unwrap()
-            .max_channels = MAX_CHANNELS;
         session.flush().unwrap();
         assert!(session.kex.active(), "the peer never answers this rekey");
 
@@ -1947,7 +1945,7 @@ mod tests {
             field.encode(&mut open).unwrap();
         }
         let mut handler = AcceptSessions(0);
-        for _ in 0..200 {
+        for _ in 0..MAX_CHANNELS + 200 {
             let mut pkt = session
                 .maybe_decompress(&incoming_packet(open.clone()))
                 .unwrap();

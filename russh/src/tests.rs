@@ -481,7 +481,7 @@ mod channels {
             ServerHandle {},
             |c| async move { c },
             |s| async move {
-                let limit = client::Config::default().max_channels;
+                let limit = crate::MAX_CHANNELS;
                 let mut channels = Vec::new();
                 for _ in 0..limit {
                     channels.push(s.channel_open_session().await.unwrap());
@@ -1327,12 +1327,6 @@ pub(crate) mod raw_no_crypto {
     }
 
     const MSG_CHANNEL_OPEN_FAILURE: u8 = 92;
-    const TEST_MAX_CHANNELS: usize = 4;
-
-    fn limit_channels(mut config: Arc<server::Config>) -> Arc<server::Config> {
-        Arc::get_mut(&mut config).unwrap().max_channels = TEST_MAX_CHANNELS;
-        config
-    }
 
     /// Returns the number of confirmations. Every other reply must be an
     /// `SSH_OPEN_RESOURCE_SHORTAGE` failure
@@ -1357,17 +1351,14 @@ pub(crate) mod raw_no_crypto {
             .count()
     }
 
-    /// The handler accepts every open that it sees. Opens over `max_channels`
+    /// The handler accepts every open that it sees. Opens over the limit
     /// are refused before the handler is called
     #[tokio::test]
     async fn channel_opens_over_the_limit_are_refused() {
-        let mut session =
-            RawSession::connect_without_kex_with_config(limit_channels(no_crypto_server_config()))
-                .await;
-        raw_client_no_crypto_kex(&mut session.stream).await.unwrap();
+        let mut session = RawSession::connect().await;
         session.auth_none().await.unwrap();
 
-        const OPENS: usize = TEST_MAX_CHANNELS + 6;
+        const OPENS: usize = crate::MAX_CHANNELS + 6;
         for _ in 0..OPENS {
             let mut open = vec![MSG_CHANNEL_OPEN];
             open.extend(channel_open_payload(b"session"));
@@ -1376,9 +1367,9 @@ pub(crate) mod raw_no_crypto {
 
         assert_eq!(
             read_channel_open_replies(&mut session, OPENS).await,
-            TEST_MAX_CHANNELS
+            crate::MAX_CHANNELS
         );
-        assert_eq!(channel_opens_handled(&session), TEST_MAX_CHANNELS);
+        assert_eq!(channel_opens_handled(&session), crate::MAX_CHANNELS);
     }
 
     fn no_crypto_server_config() -> Arc<server::Config> {

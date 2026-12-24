@@ -2062,7 +2062,7 @@ impl Session {
 
         let sender_channel = if let Some(ref mut enc) = self.common.encrypted {
             // Nothing is allocated or queued for a refused open
-            if enc.channels.len() + self.pending_channel_opens >= self.common.config.max_channels {
+            if enc.channels.len() + self.pending_channel_opens >= crate::MAX_CHANNELS {
                 debug!("channel limit reached, refusing channel open");
                 msg.fail(
                     &mut enc.write,
