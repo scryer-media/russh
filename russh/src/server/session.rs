@@ -25,7 +25,9 @@ pub struct Session {
     pub(crate) receiver: Receiver<Msg>,
     pub(crate) target_window_size: u32,
     pub(crate) pending_reads: Vec<Vec<u8>>,
-    pub(crate) pending_len: u32,
+    pub(crate) pending_len: u64,
+    /// Peer channel opens that the handler has not answered yet
+    pub(crate) pending_channel_opens: usize,
     pub(crate) channels: HashMap<ChannelId, ChannelRef>,
     pub(crate) deliveries: crate::channels::Deliveries,
     pub(crate) open_global_requests: VecDeque<GlobalRequestResponse>,
@@ -409,13 +411,13 @@ impl Handle {
                     window_size_ref.grow(window_size).await;
 
                     return Ok(Channel {
+                        read_half: ChannelReadHalf::new(receiver, &window_size_ref),
                         write_half: ChannelWriteHalf {
                             id,
                             sender: self.sender.clone(),
                             max_packet_size,
                             window_size: window_size_ref,
                         },
-                        read_half: ChannelReadHalf { receiver },
                     });
                 }
                 Some(ChannelMsg::OpenFailure(reason)) => {
@@ -644,18 +646,18 @@ impl Session {
     /// room. Does not wait for a slow reader.
     pub(crate) async fn deliver(&mut self, channel: ChannelId, msg: ChannelMsg) {
         if let Some(chan) = self.channels.get(&channel) {
-            self.deliveries.deliver(channel, chan, msg).await;
+            self.deliveries.deliver_to(channel, chan, msg).await;
         }
     }
 
     /// Gives the client back the window for data the channel's reader has
-    /// been handed.
+    /// taken from its queue.
     pub(crate) fn refill_window<H: Handler>(
         &mut self,
         channel: ChannelId,
         handler: &mut H,
     ) -> Result<(), H::Error> {
-        let held = self.deliveries.held_bytes(channel);
+        let held = self.deliveries.unread(channel, self.channels.get(&channel));
         let target = self.target_window_size;
         if let Some(ref mut enc) = self.common.encrypted
             && enc.refill_window(channel, held, target)?
@@ -766,6 +768,12 @@ impl Session {
                 (channel, room) = self.deliveries.ready(), if !self.deliveries.is_empty() => {
                     self.deliveries.hand_over(channel, room);
                     self.refill_window(channel, &mut handler)?;
+                }
+                Some(channel) = self.deliveries.reads.recv(), if !self.kex.active() => {
+                    if let Some(chan) = self.channels.get(&channel) {
+                        crate::channels::Deliveries::acknowledge(chan);
+                        self.refill_window(channel, &mut handler)?;
+                    }
                 }
                 r = &mut reading, if unwritten < crate::WRITE_BACKLOG_HOLDS_READING => {
                     let (stream_read, mut buffer, mut opening_cipher) = match r {
@@ -1157,6 +1165,7 @@ impl Session {
         pending: PendingChannelOpen,
         result: Result<(), ChannelOpenFailure>,
     ) -> Result<(), Error> {
+        self.pending_channel_opens = self.pending_channel_opens.saturating_sub(1);
         if let Some(ref mut enc) = self.common.encrypted {
             match result {
                 Ok(()) => {
@@ -1732,6 +1741,7 @@ mod tests {
             target_window_size: config.window_size,
             pending_reads: Vec::new(),
             pending_len: 0,
+            pending_channel_opens: 0,
             channels: HashMap::new(),
             deliveries: Default::default(),
             open_global_requests: VecDeque::new(),
@@ -1863,6 +1873,108 @@ mod tests {
         let enc = session.common.encrypted.as_mut().unwrap();
         enc.kex = KEXES.get(&crate::kex::CURVE25519).unwrap().make();
         enc.decompress = Decompress::None;
+    }
+
+    #[tokio::test]
+    async fn unsupported_open_has_one_reply() {
+        for (name, reason) in [
+            (
+                "unknown@example.invalid",
+                ChannelOpenFailure::UnknownChannelType,
+            ),
+            (
+                "auth-agent@openssh.com",
+                ChannelOpenFailure::AdministrativelyProhibited,
+            ),
+        ] {
+            let mut session = authenticated_session();
+            let mut open = vec![crate::msg::CHANNEL_OPEN];
+            name.encode(&mut open).unwrap();
+            for field in [7u32, 1024, 512] {
+                field.encode(&mut open).unwrap();
+            }
+            session
+                .process_packet(&mut AcceptSessions(0), &open)
+                .await
+                .unwrap();
+            assert!(session.common.encrypted.as_ref().unwrap().write.is_empty());
+            let msg = session.priority_receiver.try_recv().unwrap();
+            session.dispatch_msg(msg).unwrap();
+            let bytes = &session.common.encrypted.as_ref().unwrap().write;
+            assert_eq!(bytes[4], crate::msg::CHANNEL_OPEN_FAILURE);
+            assert_eq!(&bytes[9..13], &reason.code().to_be_bytes());
+            assert_eq!(session.pending_channel_opens, 0);
+            assert!(session.priority_receiver.try_recv().is_err());
+        }
+    }
+
+    struct AcceptSessions(usize);
+
+    impl crate::server::Handler for AcceptSessions {
+        type Error = crate::Error;
+
+        async fn channel_open_session(
+            &mut self,
+            _channel: crate::Channel<Msg>,
+            reply: ChannelOpenHandle,
+            _session: &mut Session,
+        ) -> Result<(), Self::Error> {
+            self.0 += 1;
+            reply.accept().await;
+            Ok(())
+        }
+    }
+
+    /// Replies to channel opens are held back during a rekey that we started.
+    /// At most `max_channels` opens may each hold a channel and a queued reply
+    #[tokio::test]
+    async fn channel_open_flood_during_stalled_rekey_is_bounded() {
+        const MAX_CHANNELS: usize = 4;
+        let mut session = authenticated_session();
+        allow_rekey(
+            &mut session,
+            crate::Limits::new(0, 0, Duration::from_secs(3600)),
+        );
+        Arc::get_mut(&mut session.common.config)
+            .unwrap()
+            .max_channels = MAX_CHANNELS;
+        session.flush().unwrap();
+        assert!(session.kex.active(), "the peer never answers this rekey");
+
+        let mut open = vec![crate::msg::CHANNEL_OPEN];
+        "session".encode(&mut open).unwrap();
+        for field in [0u32, 1024 * 1024, 32 * 1024] {
+            field.encode(&mut open).unwrap();
+        }
+        let mut handler = AcceptSessions(0);
+        for _ in 0..200 {
+            let mut pkt = session
+                .maybe_decompress(&incoming_packet(open.clone()))
+                .unwrap();
+            super::super::reply(&mut session, &mut handler, &mut pkt)
+                .await
+                .unwrap();
+        }
+        assert_eq!(handler.0, MAX_CHANNELS);
+        assert_eq!(session.pending_channel_opens, MAX_CHANNELS);
+
+        let mut queued = Vec::new();
+        while let Ok(msg) = session.priority_receiver.try_recv() {
+            queued.push(msg);
+        }
+        assert_eq!(queued.len(), MAX_CHANNELS);
+
+        // The opened channels still count against the limit
+        for msg in queued {
+            session.dispatch_msg(msg).unwrap();
+        }
+        assert_eq!(session.pending_channel_opens, 0);
+        assert_eq!(session.channels.len(), MAX_CHANNELS);
+        let mut pkt = session.maybe_decompress(&incoming_packet(open)).unwrap();
+        super::super::reply(&mut session, &mut handler, &mut pkt)
+            .await
+            .unwrap();
+        assert_eq!(handler.0, MAX_CHANNELS);
     }
 
     #[test]

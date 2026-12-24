@@ -18,16 +18,12 @@ const HANDLE_DATA_COUNT: usize = 64;
 async fn test_backpressure() -> Result<(), anyhow::Error> {
     env_logger::init();
 
-    let addr = addr();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+    let addr = listener.local_addr()?;
     let data = data();
     let (tx, rx) = watch::channel(());
 
-    tokio::spawn(Server::run(addr, rx));
-
-    // Wait until the server is started
-    while TcpStream::connect(addr).is_err() {
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
+    tokio::spawn(Server::run(listener, rx));
 
     stream(addr, &data, tx).await?;
 
@@ -116,16 +112,15 @@ async fn stream(addr: SocketAddr, data: &[u8], tx: watch::Sender<()>) -> Result<
 
     let mut writer = channel.make_writer();
 
-    // TCP listener will buffer one extra message
-    for _ in 0..=CHANNEL_BUFFER_SIZE {
-        assert!(writer.write(data).await.is_ok());
-    }
-    let pending_write = async { writer.write(data).await.unwrap() };
-    sleep(std::time::Duration::from_millis(100)).await;
-    assert_eq!(pending_write.now_or_never(), None);
-    // Make space on the buffer
+    // A ping after the full window proves that the peer has processed it.
+    // Spare queue slots alone must not restore credit.
+    writer.write_all(data).await?;
+    session.send_ping().await?;
+    let next = writer.write_all(data);
+    tokio::pin!(next);
+    assert!(next.as_mut().now_or_never().is_none());
     tx.send(()).unwrap();
-    assert!(writer.write(data).await.is_ok());
+    next.await?;
 
     Ok(())
 }
@@ -151,7 +146,7 @@ struct Server {
 }
 
 impl Server {
-    async fn run(addr: SocketAddr, rx: watch::Receiver<()>) {
+    async fn run(listener: tokio::net::TcpListener, rx: watch::Receiver<()>) {
         let config = Arc::new(server::Config {
             keys: vec![PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap()],
             window_size: WINDOW_SIZE as u32,
@@ -160,7 +155,7 @@ impl Server {
         });
         let mut sh = Server { rx: Some(rx) };
 
-        sh.run_on_address(config, addr).await.unwrap();
+        sh.run_on_socket(config, &listener).await.unwrap();
     }
 }
 

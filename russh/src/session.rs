@@ -319,14 +319,19 @@ impl Encrypted {
     }
 
     /// Counts received data against the window the peer was given.
-    pub(crate) fn take_window(&mut self, channel: ChannelId, len: usize) {
-        if let Some(channel) = self.channels.get_mut(&channel) {
-            // Ignore extra data.
-            // https://tools.ietf.org/html/rfc4254#section-5.2
-            if len as u32 <= channel.sender_window_size {
-                channel.sender_window_size -= len as u32;
-            }
-        }
+    /// Discard excess data before queueing it or calling a handler (RFC 4254 §5.2).
+    pub(crate) fn take_window(&mut self, channel: ChannelId, len: usize) -> bool {
+        let Some(channel) = self.channels.get_mut(&channel) else {
+            return false;
+        };
+        let Ok(len) = u32::try_from(len) else {
+            return false;
+        };
+        let Some(remaining) = channel.sender_window_size.checked_sub(len) else {
+            return false;
+        };
+        channel.sender_window_size = remaining;
+        true
     }
 
     /// Gives the peer its window back, less the `held` bytes that have
@@ -1044,6 +1049,21 @@ mod tests {
             packet_types(&encrypted.write),
             vec![msg::CHANNEL_DATA, msg::CHANNEL_EOF]
         );
+    }
+
+    #[test]
+    fn only_data_that_fits_can_consume_receive_credit() {
+        let mut enc = test_encrypted();
+        let id = enc.new_channel(1, 1024);
+        assert!(!enc.take_window(id, 2));
+        assert!(enc.take_window(id, 1));
+        assert!(!enc.take_window(id, 1));
+        assert!(!enc.refill_window(id, 1, 1).unwrap());
+        // A handler can deliberately stop refills by setting the target to one.
+        assert!(!enc.refill_window(id, 0, 1).unwrap());
+        assert!(!enc.refill_window(id, 1, 2).unwrap());
+        assert!(enc.refill_window(id, 0, 2).unwrap());
+        assert!(enc.take_window(id, 2));
     }
 
     #[test]
