@@ -1144,6 +1144,7 @@ where
         sender: handle.clone(),
         pending_reads: Vec::new(),
         pending_len: 0,
+        pending_channel_opens: 0,
         channels: HashMap::new(),
         deliveries: Default::default(),
         open_global_requests: VecDeque::new(),
@@ -1247,9 +1248,8 @@ async fn reply<H: Handler + Send>(
                 if kex.peer_kexinit_received() {
                     return Err(crate::Error::Inconsistent.into());
                 }
-                session.pending_len = session.pending_len.saturating_add(pkt.buffer.len() as u32);
-                if u64::from(session.pending_len) > 2 * u64::from(session.common.config.window_size)
-                {
+                session.pending_len = session.pending_len.saturating_add(pkt.buffer.len() as u64);
+                if session.pending_len > 2 * u64::from(session.common.config.window_size) {
                     return Err(crate::Error::Pending.into());
                 }
             }

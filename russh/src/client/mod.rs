@@ -95,7 +95,9 @@ pub struct Session {
     deliveries: crate::channels::Deliveries,
     target_window_size: u32,
     pending_reads: Vec<Vec<u8>>,
-    pending_len: u32,
+    pending_len: u64,
+    /// Server channel opens that the handler has not answered yet
+    pending_channel_opens: usize,
     priority_sender: UnboundedSender<Msg>,
     priority_receiver: UnboundedReceiver<Msg>,
     inbound_channel_sender: Sender<Msg>,
@@ -785,13 +787,13 @@ impl<H: Handler> Handle<H> {
                     window_size_ref.grow(window_size).await;
 
                     return Ok(Channel {
+                        read_half: ChannelReadHalf::new(receiver, &window_size_ref),
                         write_half: ChannelWriteHalf {
                             id,
                             sender: self.sender.clone(),
                             max_packet_size,
                             window_size: window_size_ref,
                         },
-                        read_half: ChannelReadHalf { receiver },
                     });
                 }
                 Some(ChannelMsg::OpenFailure(reason)) => {
@@ -1390,6 +1392,7 @@ impl Session {
             deliveries: Default::default(),
             pending_reads: Vec::new(),
             pending_len: 0,
+            pending_channel_opens: 0,
             open_global_requests: VecDeque::new(),
             server_sig_algs: None,
             ext_info_count: 0,
@@ -1507,6 +1510,12 @@ impl Session {
                 (channel, room) = self.deliveries.ready(), if !self.deliveries.is_empty() => {
                     self.deliveries.hand_over(channel, room);
                     self.refill_window(channel, handler)?;
+                }
+                Some(channel) = self.deliveries.reads.recv(), if !self.kex.active() => {
+                    if let Some(chan) = self.channels.get(&channel) {
+                        crate::channels::Deliveries::acknowledge(chan);
+                        self.refill_window(channel, handler)?;
+                    }
                 }
                 r = &mut reading, if unwritten < crate::WRITE_BACKLOG_HOLDS_READING => {
                     let (stream_read, mut buffer, mut opening_cipher) = match r {
@@ -1673,18 +1682,18 @@ impl Session {
     /// room. Does not wait for a slow reader.
     pub(crate) async fn deliver(&mut self, channel: ChannelId, msg: ChannelMsg) {
         if let Some(chan) = self.channels.get(&channel) {
-            self.deliveries.deliver(channel, chan, msg).await;
+            self.deliveries.deliver_to(channel, chan, msg).await;
         }
     }
 
     /// Gives the server back the window for data the channel's reader has
-    /// been handed.
+    /// taken from its queue.
     pub(crate) fn refill_window<H: Handler>(
         &mut self,
         channel: ChannelId,
         client: &mut H,
     ) -> Result<(), H::Error> {
-        let held = self.deliveries.held_bytes(channel);
+        let held = self.deliveries.unread(channel, self.channels.get(&channel));
         let target = self.common.config.window_size;
         if let Some(ref mut enc) = self.common.encrypted
             && enc.refill_window(channel, held, target)?
@@ -1958,6 +1967,7 @@ impl Session {
         pending: crate::PendingChannelOpen,
         result: Result<(), ChannelOpenFailure>,
     ) -> Result<(), crate::Error> {
+        self.pending_channel_opens = self.pending_channel_opens.saturating_sub(1);
         if let Some(ref mut enc) = self.common.encrypted {
             match result {
                 Ok(()) => {
@@ -2118,9 +2128,8 @@ async fn reply<H: Handler>(
                 if kex.peer_kexinit_received() {
                     return Err(crate::Error::Inconsistent.into());
                 }
-                session.pending_len = session.pending_len.saturating_add(pkt.buffer.len() as u32);
-                if u64::from(session.pending_len) > 2 * u64::from(session.common.config.window_size)
-                {
+                session.pending_len = session.pending_len.saturating_add(pkt.buffer.len() as u64);
+                if session.pending_len > 2 * u64::from(session.common.config.window_size) {
                     return Err(crate::Error::Pending.into());
                 }
             }
@@ -2521,6 +2530,57 @@ mod tests {
             reply.try_recv(),
             Ok(Err(crate::Error::RequestDenied))
         ));
+    }
+
+    #[tokio::test]
+    async fn unsupported_open_has_one_reply() {
+        let (mut session, _sender, _replies) = keyboard_interactive_session();
+        session.common.encrypted.as_mut().unwrap().state = EncryptedState::Authenticated;
+        let mut packet = vec![msg::CHANNEL_OPEN];
+        "unknown@example.invalid".encode(&mut packet).unwrap();
+        for field in [7u32, 1024, 512] {
+            field.encode(&mut packet).unwrap();
+        }
+        session
+            .process_packet(&mut TestHandler, &packet)
+            .await
+            .unwrap();
+        assert!(session.common.encrypted.as_ref().unwrap().write.is_empty());
+        let Msg::ServerChannelOpenReply { pending, result } =
+            session.priority_receiver.try_recv().unwrap()
+        else {
+            panic!("expected a channel open reply");
+        };
+        assert_eq!(result, Err(ChannelOpenFailure::UnknownChannelType));
+        session
+            .finalize_server_channel_open_reply(pending, result)
+            .unwrap();
+        assert_eq!(session.pending_channel_opens, 0);
+        assert!(session.priority_receiver.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn only_known_keepalive_names_are_acknowledged() {
+        for (name, expected) in [
+            ("keepalive", msg::REQUEST_SUCCESS),
+            ("keepalive@openssh.com", msg::REQUEST_SUCCESS),
+            ("keepalive-other@example.invalid", msg::REQUEST_FAILURE),
+        ] {
+            let (mut session, _sender, _replies) = keyboard_interactive_session();
+            session.common.encrypted.as_mut().unwrap().state = EncryptedState::Authenticated;
+            let mut packet = vec![msg::GLOBAL_REQUEST];
+            name.encode(&mut packet).unwrap();
+            packet.push(1);
+            session
+                .process_packet(&mut TestHandler, &packet)
+                .await
+                .unwrap();
+            assert_eq!(
+                session.common.encrypted.as_ref().unwrap().write,
+                [0, 0, 0, 1, expected],
+                "{name}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -3124,6 +3184,9 @@ pub trait Handler: Sized + Send {
 
     /// Called when the server opens a channel for a new remote port forwarding connection.
     ///
+    /// The default implementation rejects the channel. An application that expects
+    /// these channels must override this method.
+    ///
     /// Call [`reply.accept().await`](ChannelOpenHandle::accept) to confirm, or
     /// [`reply.reject(reason).await`](ChannelOpenHandle::reject) to decline.
     /// Dropping `reply` automatically rejects.
@@ -3139,13 +3202,13 @@ pub trait Handler: Sized + Send {
         reply: ChannelOpenHandle,
         session: &mut Session,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send {
-        async move {
-            reply.accept().await;
-            Ok(())
-        }
+        async { Ok(()) }
     }
 
     /// Called when the server opens a channel for a new remote UDS forwarding connection.
+    ///
+    /// The default implementation rejects the channel. An application that expects
+    /// these channels must override this method.
     ///
     /// Call [`reply.accept().await`](ChannelOpenHandle::accept) to confirm, or
     /// [`reply.reject(reason).await`](ChannelOpenHandle::reject) to decline.
@@ -3158,13 +3221,13 @@ pub trait Handler: Sized + Send {
         reply: ChannelOpenHandle,
         session: &mut Session,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send {
-        async move {
-            reply.accept().await;
-            Ok(())
-        }
+        async { Ok(()) }
     }
 
     /// Called when the server opens an agent forwarding channel.
+    ///
+    /// The default implementation rejects the channel. An application that expects
+    /// these channels must override this method.
     ///
     /// Call [`reply.accept().await`](ChannelOpenHandle::accept) to confirm, or
     /// [`reply.reject(reason).await`](ChannelOpenHandle::reject) to decline.
@@ -3176,10 +3239,7 @@ pub trait Handler: Sized + Send {
         reply: ChannelOpenHandle,
         session: &mut Session,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send {
-        async move {
-            reply.accept().await;
-            Ok(())
-        }
+        async { Ok(()) }
     }
 
     /// Called when the server attempts to open a channel of unknown type. It may return `true`,
@@ -3214,6 +3274,9 @@ pub trait Handler: Sized + Send {
 
     /// Called when the server opens a session channel.
     ///
+    /// The default implementation rejects the channel. An application that expects
+    /// these channels must override this method.
+    ///
     /// Call [`reply.accept().await`](ChannelOpenHandle::accept) to confirm, or
     /// [`reply.reject(reason).await`](ChannelOpenHandle::reject) to decline.
     /// Dropping `reply` automatically rejects.
@@ -3224,13 +3287,13 @@ pub trait Handler: Sized + Send {
         reply: ChannelOpenHandle,
         session: &mut Session,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send {
-        async move {
-            reply.accept().await;
-            Ok(())
-        }
+        async { Ok(()) }
     }
 
     /// Called when the server opens a direct tcp/ip channel (non-standard).
+    ///
+    /// The default implementation rejects the channel. An application that expects
+    /// these channels must override this method.
     ///
     /// Call [`reply.accept().await`](ChannelOpenHandle::accept) to confirm, or
     /// [`reply.reject(reason).await`](ChannelOpenHandle::reject) to decline.
@@ -3247,13 +3310,13 @@ pub trait Handler: Sized + Send {
         reply: ChannelOpenHandle,
         session: &mut Session,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send {
-        async move {
-            reply.accept().await;
-            Ok(())
-        }
+        async { Ok(()) }
     }
 
     /// Called when the server opens a direct-streamlocal channel (non-standard).
+    ///
+    /// The default implementation rejects the channel. An application that expects
+    /// these channels must override this method.
     ///
     /// Call [`reply.accept().await`](ChannelOpenHandle::accept) to confirm, or
     /// [`reply.reject(reason).await`](ChannelOpenHandle::reject) to decline.
@@ -3266,13 +3329,13 @@ pub trait Handler: Sized + Send {
         reply: ChannelOpenHandle,
         session: &mut Session,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send {
-        async move {
-            reply.accept().await;
-            Ok(())
-        }
+        async { Ok(()) }
     }
 
     /// Called when the server opens an X11 channel.
+    ///
+    /// The default implementation rejects the channel. An application that expects
+    /// these channels must override this method.
     ///
     /// Call [`reply.accept().await`](ChannelOpenHandle::accept) to confirm, or
     /// [`reply.reject(reason).await`](ChannelOpenHandle::reject) to decline.
@@ -3286,10 +3349,7 @@ pub trait Handler: Sized + Send {
         reply: ChannelOpenHandle,
         session: &mut Session,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send {
-        async move {
-            reply.accept().await;
-            Ok(())
-        }
+        async { Ok(()) }
     }
 
     /// Called when the server sends us data. The `extended_code`

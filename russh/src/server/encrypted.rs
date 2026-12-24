@@ -930,6 +930,7 @@ mod tests {
             sender: handle,
             pending_reads: Vec::new(),
             pending_len: 0,
+            pending_channel_opens: 0,
             channels: std::collections::HashMap::new(),
             open_global_requests: std::collections::VecDeque::new(),
             kex: SessionKexState::Idle,
@@ -1572,8 +1573,10 @@ impl Session {
                 trace!("handler.data {ext:?} {channel_num:?}");
                 let data = map_err!(Bytes::decode(r))?;
                 map_err!(ensure_end(r))?;
-                if let Some(ref mut enc) = self.common.encrypted {
-                    enc.take_window(channel_num, data.len());
+                if let Some(ref mut enc) = self.common.encrypted
+                    && !enc.take_window(channel_num, data.len())
+                {
+                    return Ok(());
                 }
                 let msg = match ext {
                     Some(ext) => ChannelMsg::ExtendedData {
@@ -2058,10 +2061,21 @@ impl Session {
         let msg = OpenChannelMessage::parse(r)?;
 
         let sender_channel = if let Some(ref mut enc) = self.common.encrypted {
+            // Nothing is allocated or queued for a refused open
+            if enc.channels.len() + self.pending_channel_opens >= crate::MAX_CHANNELS {
+                debug!("channel limit reached, refusing channel open");
+                msg.fail(
+                    &mut enc.write,
+                    msg::SSH_OPEN_RESOURCE_SHORTAGE,
+                    b"Resource shortage",
+                )?;
+                return Ok(());
+            }
             enc.new_channel_id()
         } else {
             unreachable!()
         };
+        self.pending_channel_opens += 1;
         let channel_params = ChannelParams {
             recipient_channel: msg.recipient_channel,
 
@@ -2142,31 +2156,15 @@ impl Session {
                     .channel_open_direct_streamlocal(channel, &d.socket_path, reply, self)
                     .await
             }
-            ChannelType::ForwardedStreamLocal(_) => {
-                if let Some(ref mut enc) = self.common.encrypted {
-                    msg.fail(
-                        &mut enc.write,
-                        msg::SSH_OPEN_ADMINISTRATIVELY_PROHIBITED,
-                        b"Unsupported channel type",
-                    )?;
-                }
-                Ok(())
-            }
-            ChannelType::AgentForward => {
-                if let Some(ref mut enc) = self.common.encrypted {
-                    msg.fail(
-                        &mut enc.write,
-                        msg::SSH_OPEN_ADMINISTRATIVELY_PROHIBITED,
-                        b"Unsupported channel type",
-                    )?;
-                }
+            ChannelType::ForwardedStreamLocal(_) | ChannelType::AgentForward => {
+                reply
+                    .reject(ChannelOpenFailure::AdministrativelyProhibited)
+                    .await;
                 Ok(())
             }
             ChannelType::Unknown { typ } => {
                 debug!("unknown channel type: {typ}");
-                if let Some(ref mut enc) = self.common.encrypted {
-                    msg.unknown_type(&mut enc.write)?;
-                }
+                reply.reject(ChannelOpenFailure::UnknownChannelType).await;
                 Ok(())
             }
         }

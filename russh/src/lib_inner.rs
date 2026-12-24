@@ -540,6 +540,10 @@ pub(crate) const WRITE_BACKLOG_HOLDS_OUTPUT: usize = 256 * 1024;
 /// it stops reading until the transport takes some.
 pub(crate) const WRITE_BACKLOG_HOLDS_READING: usize = 1024 * 1024;
 
+/// Refuse peer opens once registered channels and pending decisions reach
+/// the upstream default. Keep both public Config structs literal-compatible.
+pub(crate) const MAX_CHANNELS: usize = 1024;
+
 pub(crate) async fn flush_or_timeout<W: AsyncWrite + Unpin>(
     writer: &mut sshbuffer::PacketWriter,
     stream: &mut W,

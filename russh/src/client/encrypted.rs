@@ -612,8 +612,10 @@ impl Session {
                 if !self.common.is_established_channel(channel_num) {
                     return Ok(());
                 }
-                if let Some(ref mut enc) = self.common.encrypted {
-                    enc.take_window(channel_num, data.len());
+                if let Some(ref mut enc) = self.common.encrypted
+                    && !enc.take_window(channel_num, data.len())
+                {
+                    return Ok(());
                 }
                 self.deliver(channel_num, ChannelMsg::Data { data: data.clone() })
                     .await;
@@ -630,8 +632,10 @@ impl Session {
                 if !self.common.is_established_channel(channel_num) {
                     return Ok(());
                 }
-                if let Some(ref mut enc) = self.common.encrypted {
-                    enc.take_window(channel_num, data.len());
+                if let Some(ref mut enc) = self.common.encrypted
+                    && !enc.take_window(channel_num, data.len())
+                {
+                    return Ok(());
                 }
                 self.deliver(
                     channel_num,
@@ -777,7 +781,7 @@ impl Session {
                 let req = map_err!(String::decode(&mut r))?;
                 let wants_reply = map_err!(u8::decode(&mut r))?;
                 if let Some(ref mut enc) = self.common.encrypted {
-                    if req.starts_with("keepalive") {
+                    if matches!(req.as_str(), "keepalive" | "keepalive@openssh.com") {
                         map_err!(ensure_end(&r))?;
                         if wants_reply == 1 {
                             trace!("Received keep alive message: {req:?}",);
@@ -834,10 +838,21 @@ impl Session {
                 let msg = OpenChannelMessage::parse(&mut r)?;
 
                 let id = if let Some(ref mut enc) = self.common.encrypted {
+                    // Nothing is allocated or queued for a refused open
+                    if enc.channels.len() + self.pending_channel_opens >= crate::MAX_CHANNELS {
+                        debug!("channel limit reached, refusing channel open");
+                        msg.fail(
+                            &mut enc.write,
+                            msg::SSH_OPEN_RESOURCE_SHORTAGE,
+                            b"Resource shortage",
+                        )?;
+                        return Ok(());
+                    }
                     enc.new_channel_id()
                 } else {
                     return Err(crate::Error::Inconsistent.into());
                 };
+                self.pending_channel_opens += 1;
 
                 let channel_params = ChannelParams {
                     recipient_channel: msg.recipient_channel,
@@ -953,9 +968,7 @@ impl Session {
                                 .await?;
                         } else {
                             debug!("unknown channel type: {typ}");
-                            if let Some(ref mut enc) = self.common.encrypted {
-                                msg.unknown_type(&mut enc.write)?;
-                            }
+                            reply.reject(ChannelOpenFailure::UnknownChannelType).await;
                         }
                     }
                 };

@@ -1,5 +1,7 @@
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::task::{Context, Poll, ready};
 
 use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -122,6 +124,7 @@ pub(crate) struct WindowSizeRef {
     value: Arc<Mutex<u32>>,
     notifier: Arc<Notify>,
     closed: Arc<AtomicBool>,
+    incoming: Arc<ReadCredit>,
 }
 
 impl WindowSizeRef {
@@ -131,6 +134,7 @@ impl WindowSizeRef {
             value: Arc::new(Mutex::new(initial)),
             notifier,
             closed: Arc::new(AtomicBool::new(false)),
+            incoming: Arc::default(),
         }
     }
 
@@ -151,11 +155,35 @@ impl WindowSizeRef {
     }
 }
 
+/// Bytes waiting in both the session backlog and the channel receiver.
+/// Only the session adds bytes, after checking them against the u32 window.
+/// The sole reader releases credit when it takes a packet.
+#[derive(Debug, Default)]
+struct ReadCredit {
+    unread: AtomicU32,
+    notified: AtomicBool,
+    wake: OnceLock<(ChannelId, tokio::sync::mpsc::UnboundedSender<ChannelId>)>,
+}
+
+impl ReadCredit {
+    fn notify(&self) {
+        // Coalesce reads into at most one pending notification per channel.
+        if let Some((id, wake)) = self.wake.get()
+            && !self.notified.swap(true, Ordering::AcqRel)
+        {
+            let _ = wake.send(*id);
+        }
+    }
+}
+
 /// A handle to the reading part of a session channel.
 ///
-/// Allows you to read from a channel without borrowing the session
+/// Allows you to read from a channel without borrowing the session.
+/// Taking a packet releases its receive-window credit. If only the session
+/// handler consumes data, drop this half so unread packets do not stall the peer.
 pub struct ChannelReadHalf {
     pub(crate) receiver: Receiver<ChannelMsg>,
+    credit: Arc<ReadCredit>,
 }
 
 impl std::fmt::Debug for ChannelReadHalf {
@@ -164,10 +192,35 @@ impl std::fmt::Debug for ChannelReadHalf {
     }
 }
 
+impl Drop for ChannelReadHalf {
+    fn drop(&mut self) {
+        self.receiver.close();
+        self.credit.notify();
+    }
+}
+
 impl ChannelReadHalf {
+    pub(crate) fn new(receiver: Receiver<ChannelMsg>, window: &WindowSizeRef) -> Self {
+        Self {
+            receiver,
+            credit: window.incoming.clone(),
+        }
+    }
+
+    fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Option<ChannelMsg>> {
+        let msg = ready!(self.receiver.poll_recv(cx));
+        if let Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. }) = &msg {
+            self.credit
+                .unread
+                .fetch_sub(data.len() as u32, Ordering::Release);
+            self.credit.notify();
+        }
+        Poll::Ready(msg)
+    }
+
     /// Awaits an incoming [`ChannelMsg`], this method returns [`None`] if the channel has been closed.
     pub async fn wait(&mut self) -> Option<ChannelMsg> {
-        self.receiver.recv().await
+        std::future::poll_fn(|cx| self.poll_recv(cx)).await
     }
 
     /// Make a reader for the [`Channel`] to receive [`ChannelMsg::Data`]
@@ -485,7 +538,7 @@ impl<S: From<(ChannelId, ChannelMsg)> + Send + Sync + 'static> Channel<S> {
     ) -> (Self, ChannelRef) {
         let (tx, rx) = tokio::sync::mpsc::channel(channel_buffer_size);
         let window_size = WindowSizeRef::new(window_size);
-        let read_half = ChannelReadHalf { receiver: rx };
+        let read_half = ChannelReadHalf::new(rx, &window_size);
         let write_half = ChannelWriteHalf {
             id,
             sender,
