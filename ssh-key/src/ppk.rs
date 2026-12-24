@@ -10,7 +10,7 @@ use aws_lc_rs::hmac::{self, HMAC_SHA1_FOR_LEGACY_USE_ONLY, HMAC_SHA256};
 use core::fmt::{Debug, Display};
 use core::num::ParseIntError;
 use core::str::FromStr;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::private::KeypairData;
 use crate::public::KeyData;
@@ -356,7 +356,13 @@ impl TryFrom<&str> for PpkWrapper {
 
                 match key {
                     "Public-Lines" => public_key = Some(decoded.to_vec()),
-                    "Private-Lines" => private_key = Some(Zeroizing::new(decoded.to_vec())),
+                    "Private-Lines" => {
+                        let len = decoded.len();
+                        // Clear the remaining base64 before retaining the decoded prefix.
+                        content[len..].zeroize();
+                        content.truncate(len);
+                        private_key = Some(content);
+                    }
                     _ => return Err(PpkParseError::UnknownKey(key.into())),
                 }
             } else {
@@ -586,6 +592,44 @@ fn decode_private_key_as(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_lines_keep_the_guarded_decode_buffer() {
+        let ppk = PpkWrapper::try_from(
+            "PuTTY-User-Key-File-3: ssh-ed25519\nPrivate-Lines: 2\nYWJj\nZA==",
+        )
+        .unwrap();
+        let private = ppk.private_key.unwrap();
+        assert_eq!(private.as_slice(), b"abcd");
+        assert!(private.capacity() >= 8);
+    }
+
+    #[test]
+    fn invalid_private_lines() {
+        let header = "PuTTY-User-Key-File-3: ssh-ed25519\nPrivate-Lines: 2\nYWJj";
+        assert!(matches!(
+            PpkWrapper::try_from(header),
+            Err(PpkParseError::Eof)
+        ));
+        let malformed = alloc::format!("{header}\n!!!!");
+        assert!(matches!(
+            PpkWrapper::try_from(malformed.as_str()),
+            Err(PpkParseError::Base64(_))
+        ));
+    }
+
+    #[test]
+    fn encrypted_private_lines_reject_wrong_password() {
+        for input in [
+            include_str!("../tests/examples/id_rsa_3072_enc.ppk2"),
+            include_str!("../tests/examples/id_ed25519_enc.ppk"),
+        ] {
+            assert!(matches!(
+                crate::PrivateKey::from_ppk(input, Some("incorrect".into())),
+                Err(Error::Ppk(PpkParseError::IncorrectMac))
+            ));
+        }
+    }
 
     #[test]
     fn argon2_params_boundaries() {
