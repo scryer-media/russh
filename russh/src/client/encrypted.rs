@@ -839,7 +839,10 @@ impl Session {
 
                 let id = if let Some(ref mut enc) = self.common.encrypted {
                     // Nothing is allocated or queued for a refused open
-                    if enc.channels.len() + self.pending_channel_opens >= crate::MAX_CHANNELS {
+                    // Channels closed here stay in `self.channels` until the peer
+            // confirms, so they count too.
+            let held = self.channels.len().max(enc.channels.len() + self.pending_channel_opens);
+            if held >= crate::MAX_CHANNELS {
                         debug!("channel limit reached, refusing channel open");
                         msg.fail(
                             &mut enc.write,

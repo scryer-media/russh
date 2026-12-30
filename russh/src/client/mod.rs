@@ -1325,6 +1325,21 @@ async fn start_reading<R: AsyncRead + Unpin>(
 }
 
 impl Session {
+    /// Whether a channel opened from this side may take a record. A channel
+    /// closed here keeps its record until the peer confirms the close, so a
+    /// peer that never confirms must not be able to grow the table: past the
+    /// limit the open fails at once and nothing is sent or kept.
+    fn has_channel_slot(&self, channel_ref: &ChannelRef) -> bool {
+        if self.channels.len() < crate::MAX_CHANNELS {
+            return true;
+        }
+        debug!("channel limit reached, not opening a channel");
+        let _ = channel_ref.try_send(ChannelMsg::OpenFailure(
+            crate::ChannelOpenFailure::ResourceShortage,
+        ));
+        false
+    }
+
     async fn accept_host<H: Handler>(
         &mut self,
         handler: &mut H,
@@ -1770,16 +1785,20 @@ impl Session {
                 }
             }
             Msg::ChannelOpenSession { channel_ref } => {
-                let id = self.channel_open_session()?;
-                self.channels.insert(id, channel_ref);
+                if self.has_channel_slot(&channel_ref) {
+                    let id = self.channel_open_session()?;
+                    self.channels.insert(id, channel_ref);
+                }
             }
             Msg::ChannelOpenX11 {
                 originator_address,
                 originator_port,
                 channel_ref,
             } => {
-                let id = self.channel_open_x11(&originator_address, originator_port)?;
-                self.channels.insert(id, channel_ref);
+                if self.has_channel_slot(&channel_ref) {
+                    let id = self.channel_open_x11(&originator_address, originator_port)?;
+                    self.channels.insert(id, channel_ref);
+                }
             }
             Msg::ChannelOpenDirectTcpIp {
                 host_to_connect,
@@ -1788,20 +1807,24 @@ impl Session {
                 originator_port,
                 channel_ref,
             } => {
-                let id = self.channel_open_direct_tcpip(
+                if self.has_channel_slot(&channel_ref) {
+                    let id = self.channel_open_direct_tcpip(
                     &host_to_connect,
                     port_to_connect,
                     &originator_address,
                     originator_port,
                 )?;
-                self.channels.insert(id, channel_ref);
+                    self.channels.insert(id, channel_ref);
+                }
             }
             Msg::ChannelOpenDirectStreamLocal {
                 socket_path,
                 channel_ref,
             } => {
-                let id = self.channel_open_direct_streamlocal(&socket_path)?;
-                self.channels.insert(id, channel_ref);
+                if self.has_channel_slot(&channel_ref) {
+                    let id = self.channel_open_direct_streamlocal(&socket_path)?;
+                    self.channels.insert(id, channel_ref);
+                }
             }
             Msg::TcpIpForward {
                 reply_channel,

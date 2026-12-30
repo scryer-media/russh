@@ -475,6 +475,21 @@ impl Handle {
 }
 
 impl Session {
+    /// Whether a channel opened from this side may take a record. A channel
+    /// closed here keeps its record until the peer confirms the close, so a
+    /// peer that never confirms must not be able to grow the table: past the
+    /// limit the open fails at once and nothing is sent or kept.
+    fn has_channel_slot(&self, channel_ref: &ChannelRef) -> bool {
+        if self.channels.len() < crate::MAX_CHANNELS {
+            return true;
+        }
+        debug!("channel limit reached, not opening a channel");
+        let _ = channel_ref.try_send(ChannelMsg::OpenFailure(
+            crate::ChannelOpenFailure::ResourceShortage,
+        ));
+        false
+    }
+
     fn maybe_decompress(&mut self, buffer: &SSHBuffer) -> Result<IncomingSshPacket, Error> {
         if let Some(ref mut enc) = self.common.encrypted {
             let mut decomp = Vec::new();
@@ -539,12 +554,16 @@ impl Session {
                 debug!("window adjusted to {new_size:?} for channel {id:?}");
             }
             Msg::ChannelOpenAgent { channel_ref } => {
-                let id = self.channel_open_agent()?;
-                self.channels.insert(id, channel_ref);
+                if self.has_channel_slot(&channel_ref) {
+                    let id = self.channel_open_agent()?;
+                    self.channels.insert(id, channel_ref);
+                }
             }
             Msg::ChannelOpenSession { channel_ref } => {
-                let id = self.channel_open_session()?;
-                self.channels.insert(id, channel_ref);
+                if self.has_channel_slot(&channel_ref) {
+                    let id = self.channel_open_session()?;
+                    self.channels.insert(id, channel_ref);
+                }
             }
             Msg::ChannelOpenDirectTcpIp {
                 host_to_connect,
@@ -553,20 +572,24 @@ impl Session {
                 originator_port,
                 channel_ref,
             } => {
-                let id = self.channel_open_direct_tcpip(
+                if self.has_channel_slot(&channel_ref) {
+                    let id = self.channel_open_direct_tcpip(
                     &host_to_connect,
                     port_to_connect,
                     &originator_address,
                     originator_port,
                 )?;
-                self.channels.insert(id, channel_ref);
+                    self.channels.insert(id, channel_ref);
+                }
             }
             Msg::ChannelOpenDirectStreamLocal {
                 socket_path,
                 channel_ref,
             } => {
-                let id = self.channel_open_direct_streamlocal(&socket_path)?;
-                self.channels.insert(id, channel_ref);
+                if self.has_channel_slot(&channel_ref) {
+                    let id = self.channel_open_direct_streamlocal(&socket_path)?;
+                    self.channels.insert(id, channel_ref);
+                }
             }
             Msg::ChannelOpenForwardedTcpIp {
                 connected_address,
@@ -575,28 +598,34 @@ impl Session {
                 originator_port,
                 channel_ref,
             } => {
-                let id = self.channel_open_forwarded_tcpip(
+                if self.has_channel_slot(&channel_ref) {
+                    let id = self.channel_open_forwarded_tcpip(
                     &connected_address,
                     connected_port,
                     &originator_address,
                     originator_port,
                 )?;
-                self.channels.insert(id, channel_ref);
+                    self.channels.insert(id, channel_ref);
+                }
             }
             Msg::ChannelOpenForwardedStreamLocal {
                 server_socket_path,
                 channel_ref,
             } => {
-                let id = self.channel_open_forwarded_streamlocal(&server_socket_path)?;
-                self.channels.insert(id, channel_ref);
+                if self.has_channel_slot(&channel_ref) {
+                    let id = self.channel_open_forwarded_streamlocal(&server_socket_path)?;
+                    self.channels.insert(id, channel_ref);
+                }
             }
             Msg::ChannelOpenX11 {
                 originator_address,
                 originator_port,
                 channel_ref,
             } => {
-                let id = self.channel_open_x11(&originator_address, originator_port)?;
-                self.channels.insert(id, channel_ref);
+                if self.has_channel_slot(&channel_ref) {
+                    let id = self.channel_open_x11(&originator_address, originator_port)?;
+                    self.channels.insert(id, channel_ref);
+                }
             }
             Msg::TcpIpForward {
                 address,
@@ -1923,6 +1952,55 @@ mod tests {
             reply.accept().await;
             Ok(())
         }
+    }
+
+    /// A channel closed here keeps its record until the peer confirms. A peer
+    /// that never confirms cannot grow the table past the limit, whichever
+    /// side opens the channels.
+    #[tokio::test]
+    async fn channels_whose_close_is_never_confirmed_are_bounded() {
+        use crate::MAX_CHANNELS;
+
+        let mut session = authenticated_session();
+        let mut refused = 0;
+        for _ in 0..MAX_CHANNELS + 50 {
+            let (sender, mut receiver) = tokio::sync::mpsc::channel(4);
+            session
+                .dispatch_msg(Msg::ChannelOpenSession {
+                    channel_ref: ChannelRef::new(sender),
+                })
+                .unwrap();
+            if let Ok(ChannelMsg::OpenFailure(reason)) = receiver.try_recv() {
+                assert_eq!(reason, ChannelOpenFailure::ResourceShortage);
+                refused += 1;
+            }
+            let open: Vec<ChannelId> = session
+                .common
+                .encrypted
+                .as_ref()
+                .unwrap()
+                .channels
+                .keys()
+                .copied()
+                .collect();
+            for id in open {
+                session.close(id).unwrap();
+            }
+        }
+        assert_eq!(refused, 50);
+        assert_eq!(session.channels.len(), MAX_CHANNELS);
+        assert!(session.common.encrypted.as_ref().unwrap().channels.is_empty());
+
+        // The peer cannot open one either while the records are held.
+        let mut open = vec![crate::msg::CHANNEL_OPEN];
+        "session".encode(&mut open).unwrap();
+        for field in [0u32, 1024 * 1024, 32 * 1024] {
+            field.encode(&mut open).unwrap();
+        }
+        let mut handler = AcceptSessions(0);
+        session.process_packet(&mut handler, &open).await.unwrap();
+        assert_eq!(handler.0, 0);
+        assert_eq!(session.channels.len(), MAX_CHANNELS);
     }
 
     /// Replies to channel opens are held back during a rekey that we started.
