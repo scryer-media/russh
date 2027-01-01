@@ -707,7 +707,7 @@ mod tests {
     #[tokio::test]
     async fn open_replies_for_established_channel_are_rejected() {
         let mut session = test_authenticated_session();
-        let channel = insert_unconfirmed_server_open(&mut session);
+        let (channel, _receiver) = insert_awaited_server_open(&mut session);
         let mut handler = ChannelCallbackProbe::default();
 
         let mut confirmation = vec![msg::CHANNEL_OPEN_CONFIRMATION];
@@ -743,7 +743,7 @@ mod tests {
     #[tokio::test]
     async fn peer_close_with_queued_output_ends_channel() {
         let mut session = test_authenticated_session();
-        let channel = insert_unconfirmed_server_open(&mut session);
+        let (channel, _receiver) = insert_awaited_server_open(&mut session);
         let mut handler = ChannelCallbackProbe::default();
 
         // Peer window of 0, so anything we write stays queued.
@@ -815,6 +815,13 @@ mod tests {
     }
 
     fn insert_unconfirmed_server_open(session: &mut Session) -> ChannelId {
+        insert_awaited_server_open(session).0
+    }
+
+    /// As above, with the queue the caller of the open still waits on.
+    fn insert_awaited_server_open(
+        session: &mut Session,
+    ) -> (ChannelId, tokio::sync::mpsc::Receiver<crate::ChannelMsg>) {
         let channel = session
             .common
             .encrypted
@@ -824,11 +831,11 @@ mod tests {
                 session.common.config.window_size,
                 session.common.config.maximum_packet_size,
             );
-        let (sender, _receiver) = tokio::sync::mpsc::channel(1);
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
         session
             .channels
             .insert(channel, crate::channels::ChannelRef::new(sender));
-        channel
+        (channel, receiver)
     }
 
     fn publickey_probe_packet(user: &str, public_key: &PublicKey) -> Vec<u8> {
@@ -1650,19 +1657,13 @@ impl Session {
                 } else {
                     return Err(Error::Inconsistent.into());
                 };
-
-                if self.channels.contains_key(&local_id) {
-                    self.deliver(
-                        local_id,
-                        ChannelMsg::Open {
-                            id: local_id,
-                            max_packet_size: msg.maximum_packet_size,
-                            window_size: msg.initial_window_size,
-                        },
-                    )
-                    .await;
-                } else {
-                    error!("no channel for id {local_id:?}");
+                let opened = ChannelMsg::Open {
+                    id: local_id,
+                    max_packet_size: msg.maximum_packet_size,
+                    window_size: msg.initial_window_size,
+                };
+                if !self.deliver_open(local_id, opened).await? {
+                    return Ok(());
                 }
                 handler
                     .channel_open_confirmation(
@@ -2062,7 +2063,10 @@ impl Session {
 
         let sender_channel = if let Some(ref mut enc) = self.common.encrypted {
             // Nothing is allocated or queued for a refused open
-            if enc.channels.len() + self.pending_channel_opens >= crate::MAX_CHANNELS {
+            // Channels closed here stay in `self.channels` until the peer
+            // confirms, so they count too.
+            let held = self.channels.len().max(enc.channels.len() + self.pending_channel_opens);
+            if held >= crate::MAX_CHANNELS {
                 debug!("channel limit reached, refusing channel open");
                 msg.fail(
                     &mut enc.write,

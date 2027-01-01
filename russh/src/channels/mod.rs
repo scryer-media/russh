@@ -19,6 +19,8 @@ mod channel_stream;
 
 mod deliveries;
 pub(crate) use deliveries::Deliveries;
+mod pending_open;
+pub(crate) use pending_open::PendingOpen;
 pub use channel_stream::ChannelStream;
 
 #[derive(Debug)]
@@ -143,6 +145,12 @@ impl WindowSizeRef {
         *value = value.saturating_add(amount);
         drop(value);
         self.notifier.notify_one();
+    }
+
+    /// Keeps `grow` waiting for as long as the guard lives.
+    #[cfg(test)]
+    pub(crate) fn hold(&self) -> tokio::sync::OwnedMutexGuard<u32> {
+        self.value.clone().try_lock_owned().unwrap()
     }
 
     pub(crate) fn close(&self) {

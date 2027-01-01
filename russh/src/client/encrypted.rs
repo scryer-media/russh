@@ -520,19 +520,13 @@ impl Session {
                 } else {
                     return Err(crate::Error::Inconsistent.into());
                 };
-
-                if self.channels.contains_key(&local_id) {
-                    self.deliver(
-                        local_id,
-                        ChannelMsg::Open {
-                            id: local_id,
-                            max_packet_size: msg.maximum_packet_size,
-                            window_size: msg.initial_window_size,
-                        },
-                    )
-                    .await;
-                } else {
-                    error!("no channel for id {local_id:?}");
+                let opened = ChannelMsg::Open {
+                    id: local_id,
+                    max_packet_size: msg.maximum_packet_size,
+                    window_size: msg.initial_window_size,
+                };
+                if !self.deliver_open(local_id, opened).await? {
+                    return Ok(());
                 }
 
                 client
@@ -839,7 +833,10 @@ impl Session {
 
                 let id = if let Some(ref mut enc) = self.common.encrypted {
                     // Nothing is allocated or queued for a refused open
-                    if enc.channels.len() + self.pending_channel_opens >= crate::MAX_CHANNELS {
+                    // Channels closed here stay in `self.channels` until the peer
+            // confirms, so they count too.
+            let held = self.channels.len().max(enc.channels.len() + self.pending_channel_opens);
+            if held >= crate::MAX_CHANNELS {
                         debug!("channel limit reached, refusing channel open");
                         msg.fail(
                             &mut enc.write,

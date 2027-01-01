@@ -1,10 +1,10 @@
-use log::error;
+use log::{debug, error};
 use ssh_encoding::Encode;
 use tokio::sync::oneshot;
 
 use crate::client::Session;
 use crate::session::EncryptedState;
-use crate::{ChannelId, CryptoVec, Disconnect, Pty, Sig, map_err, msg};
+use crate::{ChannelId, ChannelMsg, CryptoVec, Disconnect, Pty, Sig, map_err, msg};
 
 impl Session {
     fn channel_open_generic<F>(
@@ -15,6 +15,15 @@ impl Session {
     where
         F: FnOnce(&mut Vec<u8>) -> Result<(), crate::Error>,
     {
+        // A handler calls this directly, without the check the event loop
+        // makes for a `Handle`.
+        // This must read the same limit as `has_channel_slot`.
+        if self.held_channels() >= crate::MAX_CHANNELS {
+            debug!("channel limit reached, not opening a channel");
+            return Err(crate::Error::ChannelOpenFailure(
+                crate::ChannelOpenFailure::ResourceShortage,
+            ));
+        }
         let result = if let Some(ref mut enc) = self.common.encrypted {
             match enc.state {
                 EncryptedState::Authenticated => {
@@ -547,6 +556,28 @@ impl Session {
         } else {
             unreachable!()
         }
+    }
+
+    /// Tells the caller of an open that the peer confirmed it. If the caller
+    /// has stopped waiting, the channel is closed instead, as any channel is
+    /// closed here: nobody else would. The send itself is what finds that out,
+    /// so a caller cannot leave unnoticed between a check and the send.
+    /// Returns whether the channel stays open.
+    pub(crate) async fn deliver_open(
+        &mut self,
+        channel: ChannelId,
+        msg: ChannelMsg,
+    ) -> Result<bool, crate::Error> {
+        let Some(reference) = self.channels.get(&channel) else {
+            error!("no channel for id {channel:?}");
+            return Ok(true);
+        };
+        if self.deliveries.deliver_to(channel, reference, msg).await {
+            return Ok(true);
+        }
+        debug!("closing {channel:?}: confirmed after its caller stopped waiting");
+        self.close(channel)?;
+        Ok(false)
     }
 
     pub fn extended_data(
