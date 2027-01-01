@@ -520,19 +520,13 @@ impl Session {
                 } else {
                     return Err(crate::Error::Inconsistent.into());
                 };
-
-                if self.channels.contains_key(&local_id) {
-                    self.deliver(
-                        local_id,
-                        ChannelMsg::Open {
-                            id: local_id,
-                            max_packet_size: msg.maximum_packet_size,
-                            window_size: msg.initial_window_size,
-                        },
-                    )
-                    .await;
-                } else {
-                    error!("no channel for id {local_id:?}");
+                let opened = ChannelMsg::Open {
+                    id: local_id,
+                    max_packet_size: msg.maximum_packet_size,
+                    window_size: msg.initial_window_size,
+                };
+                if !self.deliver_open(local_id, opened).await? {
+                    return Ok(());
                 }
 
                 client

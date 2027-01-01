@@ -117,18 +117,24 @@ fn data_len(msg: &ChannelMsg) -> usize {
 }
 
 impl Deliveries {
-    pub(crate) async fn deliver_to(&mut self, id: ChannelId, chan: &ChannelRef, msg: ChannelMsg) {
+    /// Returns `false` if the channel's reader is gone.
+    pub(crate) async fn deliver_to(
+        &mut self,
+        id: ChannelId,
+        chan: &ChannelRef,
+        msg: ChannelMsg,
+    ) -> bool {
         if let Some((data, _)) = packet(&msg) {
             let credit = &chan.window_size.incoming;
             credit.wake.get_or_init(|| (id, self.wake.clone()));
             if chan.is_closed() {
-                return;
+                return false;
             }
             credit
                 .unread
                 .fetch_add(data.len() as u32, Ordering::Release);
         }
-        self.deliver(id, chan, msg).await;
+        self.deliver(id, chan, msg).await
     }
 
     pub(crate) fn unread(&self, id: ChannelId, chan: Option<&ChannelRef>) -> u32 {
@@ -150,21 +156,22 @@ impl Deliveries {
     }
 
     /// Hands `msg` to the channel, or holds it behind what is already held.
+    /// Returns `false` if the channel's reader is gone.
     pub(crate) async fn deliver(
         &mut self,
         id: ChannelId,
         sender: &Sender<ChannelMsg>,
         msg: ChannelMsg,
-    ) {
+    ) -> bool {
         if let Some(held) = self.held.get_mut(&id) {
             if held.sender.same_channel(sender) {
                 if held.append_data(&msg) {
-                    return;
+                    return true;
                 }
                 if held.queue.len() < HELD_MESSAGES_MAX {
                     held.bytes += data_len(&msg);
                     held.queue.push_back(Entry::Single(msg));
-                    return;
+                    return true;
                 }
             }
             // The queue is full, or the id now names a new channel. Either
@@ -172,7 +179,8 @@ impl Deliveries {
             self.finish_channel(id).await;
         }
         match sender.try_send(msg) {
-            Ok(()) | Err(TrySendError::Closed(_)) => {}
+            Ok(()) => true,
+            Err(TrySendError::Closed(_)) => false,
             Err(TrySendError::Full(msg)) => {
                 let bytes = data_len(&msg);
                 self.held.insert(
@@ -183,6 +191,7 @@ impl Deliveries {
                         bytes,
                     },
                 );
+                true
             }
         }
     }

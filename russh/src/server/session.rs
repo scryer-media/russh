@@ -11,7 +11,9 @@ use tokio::sync::mpsc::{Receiver, Sender, UnboundedReceiver, UnboundedSender, ch
 use tokio::sync::oneshot;
 
 use super::*;
-use crate::channels::{Channel, ChannelMsg, ChannelReadHalf, ChannelRef, ChannelWriteHalf};
+use crate::channels::{
+    Channel, ChannelMsg, ChannelReadHalf, ChannelRef, ChannelWriteHalf, PendingOpen,
+};
 use crate::helpers::NameList;
 use crate::kex::{EXTENSION_SUPPORT_AS_CLIENT, KexCause, SessionKexState};
 use crate::{ChannelOpenFailure, map_err, msg};
@@ -398,11 +400,13 @@ impl Handle {
 
     async fn wait_channel_confirmation(
         &self,
-        mut receiver: Receiver<ChannelMsg>,
+        receiver: Receiver<ChannelMsg>,
         window_size_ref: WindowSizeRef,
     ) -> Result<Channel<Msg>, Error> {
+        // Closes the channel if this future is dropped before it returns it.
+        let mut pending = PendingOpen::new(receiver, self.sender.clone());
         loop {
-            match receiver.recv().await {
+            match pending.recv().await {
                 Some(ChannelMsg::Open {
                     id,
                     max_packet_size,
@@ -411,7 +415,7 @@ impl Handle {
                     window_size_ref.grow(window_size).await;
 
                     return Ok(Channel {
-                        read_half: ChannelReadHalf::new(receiver, &window_size_ref),
+                        read_half: ChannelReadHalf::new(pending.claim(), &window_size_ref),
                         write_half: ChannelWriteHalf {
                             id,
                             sender: self.sender.clone(),
@@ -475,14 +479,32 @@ impl Handle {
 }
 
 impl Session {
+    /// Channels held against `MAX_CHANNELS`: open ones, ones the handler has
+    /// not answered, opens from this side the peer has not answered, and ones
+    /// closed here and not confirmed.
+    pub(crate) fn held_channels(&self) -> usize {
+        let open = self
+            .common
+            .encrypted
+            .as_ref()
+            .map_or(0, |enc| enc.channels.len());
+        self.channels
+            .len()
+            .max(open)
+            .saturating_add(self.pending_channel_opens)
+    }
+
     /// Whether a channel opened from this side may take a record. A channel
     /// closed here keeps its record until the peer confirms the close, so a
     /// peer that never confirms must not be able to grow the table: past the
     /// limit the open fails at once and nothing is sent or kept.
     fn has_channel_slot(&self, channel_ref: &ChannelRef) -> bool {
-        if self.channels.len() < crate::MAX_CHANNELS {
+        if self.held_channels() < crate::MAX_CHANNELS {
             return true;
         }
+        // SSH cannot withdraw an open. One whose caller stopped waiting keeps
+        // its id until the peer answers or the connection ends, so nothing is
+        // retired here to make room; this limit bounds what such opens leave.
         debug!("channel limit reached, not opening a channel");
         let _ = channel_ref.try_send(ChannelMsg::OpenFailure(
             crate::ChannelOpenFailure::ResourceShortage,
@@ -1257,6 +1279,28 @@ impl Session {
         }
     }
 
+    /// Tells the caller of an open that the peer confirmed it. If the caller
+    /// has stopped waiting, the channel is closed instead, as any channel is
+    /// closed here: nobody else would. The send itself is what finds that out,
+    /// so a caller cannot leave unnoticed between a check and the send.
+    /// Returns whether the channel stays open.
+    pub(crate) async fn deliver_open(
+        &mut self,
+        channel: ChannelId,
+        msg: ChannelMsg,
+    ) -> Result<bool, Error> {
+        let Some(reference) = self.channels.get(&channel) else {
+            error!("no channel for id {channel:?}");
+            return Ok(true);
+        };
+        if self.deliveries.deliver_to(channel, reference, msg).await {
+            return Ok(true);
+        }
+        debug!("closing {channel:?}: confirmed after its caller stopped waiting");
+        self.close(channel)?;
+        Ok(false)
+    }
+
     /// Send EOF to a channel
     pub fn eof(&mut self, channel: ChannelId) -> Result<(), Error> {
         if let Some(ref mut enc) = self.common.encrypted {
@@ -1504,6 +1548,15 @@ impl Session {
     where
         F: FnOnce(&mut Vec<u8>) -> Result<(), Error>,
     {
+        // A handler calls this directly, without the check the event loop
+        // makes for a `Handle`.
+        // This must read the same limit as `has_channel_slot`.
+        if self.held_channels() >= crate::MAX_CHANNELS {
+            debug!("channel limit reached, not opening a channel");
+            return Err(Error::ChannelOpenFailure(
+                crate::ChannelOpenFailure::ResourceShortage,
+            ));
+        }
         let result = if let Some(ref mut enc) = self.common.encrypted {
             if !matches!(
                 enc.state,
@@ -1684,6 +1737,7 @@ mod tests {
     use std::num::Wrapping;
     use std::sync::Arc;
 
+    use futures::FutureExt;
     use ssh_encoding::Encode;
 
     use super::*;
@@ -2001,6 +2055,308 @@ mod tests {
         session.process_packet(&mut handler, &open).await.unwrap();
         assert_eq!(handler.0, 0);
         assert_eq!(session.channels.len(), MAX_CHANNELS);
+    }
+
+    /// Records the opens reported to the handler as confirmed.
+    #[derive(Default)]
+    struct ConfirmedOpens(Vec<ChannelId>);
+
+    impl crate::server::Handler for ConfirmedOpens {
+        type Error = crate::Error;
+
+        async fn channel_open_confirmation(
+            &mut self,
+            id: ChannelId,
+            _max_packet_size: u32,
+            _window_size: u32,
+            _session: &mut Session,
+        ) -> Result<(), Self::Error> {
+            self.0.push(id);
+            Ok(())
+        }
+    }
+
+    /// Opens a channel as a `Handle` does. Returns its id, if it got one, and
+    /// the queue the caller waits on.
+    fn open_from_handle(
+        session: &mut Session,
+    ) -> (Option<ChannelId>, tokio::sync::mpsc::Receiver<ChannelMsg>) {
+        let before = session.common.encrypted.as_ref().unwrap().last_channel_id;
+        let (sender, receiver) = tokio::sync::mpsc::channel(4);
+        session
+            .dispatch_msg(Msg::ChannelOpenForwardedTcpIp {
+                connected_address: "localhost".into(),
+                connected_port: 80,
+                originator_address: "localhost".into(),
+                originator_port: 1234,
+                channel_ref: ChannelRef::new(sender),
+            })
+            .unwrap();
+        let last = session.common.encrypted.as_ref().unwrap().last_channel_id;
+        ((last != before).then_some(ChannelId(last.0)), receiver)
+    }
+
+    /// The peer confirms `id` as its channel 100.
+    fn open_confirmation(id: ChannelId) -> Vec<u8> {
+        let mut packet = vec![msg::CHANNEL_OPEN_CONFIRMATION];
+        for field in [id.0, 100, 1 << 20, 32768] {
+            field.encode(&mut packet).unwrap();
+        }
+        packet
+    }
+
+    fn open_failure(id: ChannelId) -> Vec<u8> {
+        let mut packet = vec![msg::CHANNEL_OPEN_FAILURE];
+        id.0.encode(&mut packet).unwrap();
+        2u32.encode(&mut packet).unwrap();
+        "".encode(&mut packet).unwrap();
+        "".encode(&mut packet).unwrap();
+        packet
+    }
+
+    fn peer_close(id: ChannelId) -> Vec<u8> {
+        let mut packet = vec![msg::CHANNEL_CLOSE];
+        id.0.encode(&mut packet).unwrap();
+        packet
+    }
+
+    #[tokio::test]
+    async fn abandoned_open_is_closed_when_the_peer_confirms_it() {
+        let mut session = authenticated_session();
+        let mut handler = ConfirmedOpens::default();
+        let (id, receiver) = open_from_handle(&mut session);
+        let id = id.unwrap();
+        drop(receiver);
+        session.common.encrypted.as_mut().unwrap().write.clear();
+
+        session
+            .process_packet(&mut handler, &open_confirmation(id))
+            .await
+            .unwrap();
+
+        // One CHANNEL_CLOSE for the peer's channel 100, behind its length.
+        let enc = session.common.encrypted.as_ref().unwrap();
+        assert_eq!(enc.write, [0, 0, 0, 5, msg::CHANNEL_CLOSE, 0, 0, 0, 100]);
+        assert!(enc.channels.is_empty());
+        assert!(handler.0.is_empty(), "the handler was told of a closed channel");
+
+        session
+            .process_packet(&mut handler, &peer_close(id))
+            .await
+            .unwrap();
+        assert!(session.channels.is_empty());
+        assert_eq!(session.held_channels(), 0);
+    }
+
+    #[tokio::test]
+    async fn abandoned_opens_count_against_the_limit_until_answered() {
+        let mut session = authenticated_session();
+        let mut handler = ConfirmedOpens::default();
+        let ids: Vec<ChannelId> = (0..crate::MAX_CHANNELS)
+            .map(|_| open_from_handle(&mut session).0.unwrap())
+            .collect();
+        let sent = session.common.encrypted.as_ref().unwrap().write.len();
+
+        let (refused, mut receiver) = open_from_handle(&mut session);
+        assert!(refused.is_none());
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(ChannelMsg::OpenFailure(
+                ChannelOpenFailure::ResourceShortage
+            ))
+        ));
+        assert_eq!(
+            session.common.encrypted.as_ref().unwrap().write.len(),
+            sent,
+            "a refused open was sent"
+        );
+        assert_eq!(session.held_channels(), crate::MAX_CHANNELS);
+
+        // A rejection frees the slot at once.
+        session
+            .process_packet(&mut handler, &open_failure(ids[0]))
+            .await
+            .unwrap();
+        assert!(open_from_handle(&mut session).0.is_some());
+        assert!(open_from_handle(&mut session).0.is_none());
+
+        // A confirmation frees it once the peer has closed its side too.
+        session
+            .process_packet(&mut handler, &open_confirmation(ids[1]))
+            .await
+            .unwrap();
+        assert!(open_from_handle(&mut session).0.is_none());
+        session
+            .process_packet(&mut handler, &peer_close(ids[1]))
+            .await
+            .unwrap();
+        assert!(open_from_handle(&mut session).0.is_some());
+    }
+
+    #[tokio::test]
+    async fn live_open_is_confirmed_and_stays_open() {
+        let mut session = authenticated_session();
+        let mut handler = ConfirmedOpens::default();
+        let (id, mut receiver) = open_from_handle(&mut session);
+        let id = id.unwrap();
+        session.common.encrypted.as_mut().unwrap().write.clear();
+
+        session
+            .process_packet(&mut handler, &open_confirmation(id))
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(ChannelMsg::Open { id: opened, .. }) if opened == id
+        ));
+        assert_eq!(handler.0, [id]);
+        assert!(session.common.is_established_channel(id));
+        assert!(session.common.encrypted.as_ref().unwrap().write.is_empty());
+    }
+
+    /// Opens a handler makes on the session itself have no queue, and count
+    /// all the same.
+    #[test]
+    fn opens_made_on_the_session_are_limited() {
+        let mut session = authenticated_session();
+        for _ in 0..crate::MAX_CHANNELS {
+            session.channel_open_session().unwrap();
+        }
+        let sent = session.common.encrypted.as_ref().unwrap().write.len();
+
+        assert!(matches!(
+            session.channel_open_session(),
+            Err(Error::ChannelOpenFailure(
+                ChannelOpenFailure::ResourceShortage
+            ))
+        ));
+        // One from a `Handle` fails alone; it does not end the session.
+        let (refused, mut receiver) = open_from_handle(&mut session);
+        assert!(refused.is_none());
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(ChannelMsg::OpenFailure(
+                ChannelOpenFailure::ResourceShortage
+            ))
+        ));
+        let enc = session.common.encrypted.as_ref().unwrap();
+        assert_eq!(enc.write.len(), sent);
+        assert_eq!(enc.channels.len(), crate::MAX_CHANNELS);
+    }
+
+    /// Takes the open a `Handle` has queued, as the event loop does.
+    fn take_open(session: &mut Session) -> ChannelId {
+        let msg = session.receiver.try_recv().unwrap();
+        session.dispatch_msg(msg).unwrap();
+        ChannelId(session.common.encrypted.as_ref().unwrap().last_channel_id.0)
+    }
+
+    /// The dropped future has asked for the close of `id`; the slot is free
+    /// once the peer closes its side.
+    async fn assert_closed_by_the_dropped_future(mut session: Session, id: ChannelId) {
+        session.common.encrypted.as_mut().unwrap().write.clear();
+        let msg = session.receiver.try_recv().unwrap();
+        assert!(matches!(&msg, Msg::Channel(closed, ChannelMsg::Close) if *closed == id));
+        session.dispatch_msg(msg).unwrap();
+        assert_eq!(
+            session.common.encrypted.as_ref().unwrap().write,
+            [0, 0, 0, 5, msg::CHANNEL_CLOSE, 0, 0, 0, 100]
+        );
+        assert_eq!(session.held_channels(), 1);
+
+        session
+            .process_packet(&mut ConfirmedOpens::default(), &peer_close(id))
+            .await
+            .unwrap();
+        assert_eq!(session.held_channels(), 0);
+    }
+
+    #[tokio::test]
+    async fn open_dropped_with_its_confirmation_queued_is_closed() {
+        let mut session = authenticated_session();
+        let handle = session.sender.clone();
+        let mut waiting = Box::pin(handle.channel_open_forwarded_tcpip("localhost", 80, "localhost", 1234));
+        assert!(waiting.as_mut().now_or_never().is_none());
+        let id = take_open(&mut session);
+
+        session
+            .process_packet(&mut ConfirmedOpens::default(), &open_confirmation(id))
+            .await
+            .unwrap();
+        assert!(session.common.is_established_channel(id));
+        drop(waiting);
+
+        assert_closed_by_the_dropped_future(session, id).await;
+    }
+
+    #[tokio::test]
+    async fn open_dropped_while_its_window_is_set_is_closed() {
+        let mut session = authenticated_session();
+        let handle = session.sender.clone();
+        let mut waiting = Box::pin(handle.channel_open_forwarded_tcpip("localhost", 80, "localhost", 1234));
+        assert!(waiting.as_mut().now_or_never().is_none());
+        let id = take_open(&mut session);
+
+        let window = session.channels[&id].window_size().hold();
+        session
+            .process_packet(&mut ConfirmedOpens::default(), &open_confirmation(id))
+            .await
+            .unwrap();
+        // Reads the confirmation and stops at the window.
+        assert!(waiting.as_mut().now_or_never().is_none());
+        drop(waiting);
+        drop(window);
+
+        assert_closed_by_the_dropped_future(session, id).await;
+    }
+
+    #[tokio::test]
+    async fn open_dropped_before_its_confirmation_is_closed() {
+        let mut session = authenticated_session();
+        let handle = session.sender.clone();
+        let mut waiting = Box::pin(handle.channel_open_forwarded_tcpip("localhost", 80, "localhost", 1234));
+        assert!(waiting.as_mut().now_or_never().is_none());
+        let id = take_open(&mut session);
+
+        drop(waiting);
+        assert!(session.receiver.try_recv().is_err(), "nothing to close yet");
+        session.common.encrypted.as_mut().unwrap().write.clear();
+
+        let mut handler = ConfirmedOpens::default();
+        session
+            .process_packet(&mut handler, &open_confirmation(id))
+            .await
+            .unwrap();
+        assert_eq!(
+            session.common.encrypted.as_ref().unwrap().write,
+            [0, 0, 0, 5, msg::CHANNEL_CLOSE, 0, 0, 0, 100]
+        );
+        session
+            .process_packet(&mut handler, &peer_close(id))
+            .await
+            .unwrap();
+        assert_eq!(session.held_channels(), 0);
+    }
+
+    #[tokio::test]
+    async fn completed_open_is_not_closed() {
+        let mut session = authenticated_session();
+        let handle = session.sender.clone();
+        let mut waiting = Box::pin(handle.channel_open_forwarded_tcpip("localhost", 80, "localhost", 1234));
+        assert!(waiting.as_mut().now_or_never().is_none());
+        let id = take_open(&mut session);
+
+        session
+            .process_packet(&mut ConfirmedOpens::default(), &open_confirmation(id))
+            .await
+            .unwrap();
+        let channel = waiting.as_mut().now_or_never().unwrap().unwrap();
+        drop(waiting);
+
+        assert_eq!(channel.id(), id);
+        assert!(session.receiver.try_recv().is_err(), "a close was asked for");
+        assert!(session.common.is_established_channel(id));
     }
 
     /// Replies to channel opens are held back during a rekey that we started.
